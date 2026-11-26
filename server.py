@@ -274,6 +274,65 @@ class SSEFrames:
         await writer.drain()
 
 
+# Loom reserves a request's whole max_tokens before it starts and refuses the request when input plus
+# max_tokens exceeds the context. Clients such as Pi send a large fixed max_tokens with every request
+# (65,536), so a conversation would be refused long before it fills the context. On that refusal the relay
+# retries once with max_tokens cut to the room that is left, when that room is at least MIN_FITTED_REPLY
+# tokens (or the whole request). Otherwise the refusal goes through, so the client compacts its history.
+CONTEXT_REFUSAL = re.compile(rb"available context size of (\d+) tokens: (\d+) input tokens and max_tokens=(\d+)")
+MIN_FITTED_REPLY = 8192
+
+
+class BufferedReader:
+    """Replays the part of a response body the relay already read, then reads on from upstream."""
+
+    def __init__(self, data, reader):
+        self.data, self.reader = bytes(data), reader
+
+    async def read(self, size):
+        if not self.data:
+            return await self.reader.read(size)
+        piece, self.data = self.data[:size], self.data[size:]
+        return piece
+
+
+async def read_error_body(reader, response):
+    fields = {key.lower(): value.strip() for line in response.split(b"\r\n")[1:]
+              if b":" in line for key, value in [line.split(b":", 1)]}
+    length = fields.get(b"content-length", b"")
+    if length.isdigit():
+        return await reader.readexactly(min(int(length), 65536))
+    data = bytearray()
+    while len(data) <= 65536 and (piece := await reader.read(65536)):
+        data.extend(piece)
+    return bytes(data)
+
+
+def fitted_request(header, body, error):
+    """The request with max_tokens cut to the remaining context, or None to pass the refusal through."""
+    match = CONTEXT_REFUSAL.search(error)
+    if not match:
+        return None
+    context, inputs, asked = map(int, match.groups())
+    room = context - inputs
+    if room >= asked or room < min(asked, MIN_FITTED_REPLY):
+        return None
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    payload["max_tokens"] = room
+    if "max_completion_tokens" in payload:
+        payload["max_completion_tokens"] = room
+    body = json.dumps(payload, ensure_ascii=False).encode()
+    lines = [line for line in header.split(b"\r\n") if line and not line.lower().startswith(b"content-length:")]
+    header = b"\r\n".join(lines + [b"Content-Length: " + str(len(body)).encode()]) + b"\r\n\r\n"
+    log_relay(f"max_tokens {asked} -> {room}: {inputs} input tokens in a {context}-token context")
+    return header, body
+
+
 async def relay(path, client_reader, client_writer):
     upstream = None
     wrote_response = False
@@ -332,6 +391,20 @@ async def relay(path, client_reader, client_writer):
                     raise
                 log_relay(f"retry {attempt}/{attempts-1} before headers ({type(exc).__name__})")
                 await asyncio.sleep(0.1)
+        if is_chat and response.split(b" ", 2)[1:2] == [b"400"]:
+            side = "upstream read"
+            error = await read_error_body(reader, response)
+            fitted = fitted_request(header, body, error)
+            if fitted is None:
+                reader = BufferedReader(error, reader)
+            else:
+                await close_writer(upstream)
+                upstream = None
+                side = "upstream request"
+                reader, upstream = await asyncio.open_unix_connection(path)
+                upstream.writelines(fitted)
+                await upstream.drain()
+                response = await reader.readuntil(b"\r\n\r\n")
         side = "downstream write"
         wrote_response = True
         client_writer.write(response)

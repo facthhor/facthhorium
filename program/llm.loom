@@ -202,7 +202,7 @@ func.def inline @global_kv_load_8x2x8x16x8(%arena: buffer, %base: offset, %layer
   func.return %dequant : vector<8xf16>
 }
 
-// kt/vmask.py: V scale forced to 0 when the key is past the last query (never-stored slot).
+// tools/q8kv.py: V scale forced to 0 when the key is past the last query (never-stored slot).
 func.def inline @global_kv_load_8x2x8x16x8_m(%arena: buffer, %base: offset, %layer: index, %pool: index, %value: i1, %i0: index, %i1: index, %i2: index, %i3: index, %i4: index, %ok: i1) -> (vector<8xf16>) {
   %stride1 = index.constant 2 : index
   %at1 = index.madd %i0, %stride1, %i1 : index

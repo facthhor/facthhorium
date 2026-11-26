@@ -11,6 +11,11 @@ The span readers used by speculative verification (g_ink_attn_split_span_q1/_q2/
 the span's last query: those slots have not been written by the current request, and on reused KV
 backing their bytes can decode as Inf/NaN scales (0 x Inf = NaN in o = fma(v, p, o)).
 
+The drafter's full-attention layer (g_dsp_attn_split_full_v2) has the same pattern on its FP16 pages: it
+loads the last, partly written context page whole and masks only the probabilities. Its pages are re-backed
+from the same pool, so in this build they can hold Q8 bytes that read as FP16 Inf/NaN. Its tail-page values
+are forced to 0 for keys past the written count (tools/dmask.py, which the FP16 programs also use).
+
 python3 tools/q8kv.py IN_LLM IN_STORAGE OUT_DIR    (writes OUT_DIR/llm.loom and OUT_DIR/storage.loom)"""
 import os
 import re
@@ -18,6 +23,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from defdiff import defs
+import dmask
 kv = True
 src = Path(sys.argv[1])
 defs0 = defs(src)
@@ -228,8 +234,11 @@ for l in lines:
     out.append(l)
 assert n_loads == 24, n_loads
 llm = '\n'.join(out)
+
+# Drafter full layer: zero the tail-page V of keys past the written count (tools/dmask.py).
+llm, n_dsp = dmask.mask(llm)
 out_dir = Path(sys.argv[3])
 out_dir.mkdir(parents=True, exist_ok=True)
 (out_dir / 'llm.loom').write_text(llm)
 (out_dir / 'storage.loom').write_text(storage)
-print('q8kv:', len(helpers), 'access helpers,', n_loads, 'masked span value loads')
+print('q8kv:', len(helpers), 'access helpers,', n_loads, 'masked span value loads,', n_dsp, 'masked drafter tail value loads')

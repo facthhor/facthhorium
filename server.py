@@ -17,30 +17,89 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent
-MODEL_ID = os.environ.get("RATI0_LOOM_MODEL_ID", "inkling-2-full")
-MODEL_CARD = str(ROOT / "facthhorium.json")
-# The card's preset picks the target weights, their program and the context cap:
-# "km" (UD-Q4_K_M, 262,144) or "xl" (UD-Q4_K_XL, 204,800).
-PRESET = os.environ.get("FACTHHORIUM_PRESET", "km")
+MODEL_CARD = ROOT / "facthhorium.json"
 
-def card_run_tags(card_path, preset):
-    """The target GGUF name and drafter tag of the selected preset, for the run header."""
-    weights, drafter = "Inkling-2-Mini.gguf", "none"
-    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, IndexError):
-        card = json.loads(Path(card_path).read_text(encoding="utf-8"))
-        chosen = card["presets"][preset]
-        variant = card["variants"][chosen["variant"]]
-        parameters = variant["services"][chosen["service"]]["parameters"]
+# Settings, read from the environment (see README, "Settings"):
+#   FACTHHORIUM_PRESET       target weights and KV cache: km-q8 (default), xl-q8, km-f16 or xl-f16.
+#                            km and xl are accepted for km-q8 and xl-q8.
+#   FACTHHORIUM_CONTEXT      context cap in tokens; default: the preset's, the largest tested on 32 GB.
+#   FACTHHORIUM_VISION       on (default) or off; off serves text only and never loads the image projector.
+#   FACTHHORIUM_DRAFT_DEPTH  DSpark draft depth, 0 to 3 (default 3); 0 turns the drafter off.
+#   FACTHHORIUM_MAX_TOKENS   default output limit per request (default 4096).
+PRESET_ALIASES = {"km": "km-q8", "xl": "xl-q8"}
+MAX_CONTEXT = 1048576  # the model's own context window
+
+
+def read_settings(card, environ):
+    """Validate the environment against the card; exit with a readable message on a bad value."""
+    presets = card["presets"]
+    preset = environ.get("FACTHHORIUM_PRESET", "km-q8").strip().lower() or "km-q8"
+    preset = PRESET_ALIASES.get(preset, preset)
+    if preset not in presets:
+        raise SystemExit(f"FACTHHORIUM_PRESET={preset!r} is not a preset; choose one of {', '.join(presets)}")
+    execution = presets[preset]["execution"]
+
+    def integer(name, default, low, high):
+        raw = environ.get(name, "").strip().replace("_", "")
+        if not raw:
+            return default
+        if not raw.isdigit() or not low <= int(raw) <= high:
+            raise SystemExit(f"{name}={environ[name]!r} must be an integer from {low} to {high}")
+        return int(raw)
+
+    vision = environ.get("FACTHHORIUM_VISION", "on").strip().lower() or "on"
+    if vision not in ("on", "off"):
+        raise SystemExit(f"FACTHHORIUM_VISION={environ['FACTHHORIUM_VISION']!r} must be on or off")
+    max_tokens = integer("FACTHHORIUM_MAX_TOKENS", execution["max_tokens"], 1, MAX_CONTEXT - 1)
+    context = integer("FACTHHORIUM_CONTEXT", execution["context_capacity"], max_tokens + 1, MAX_CONTEXT)
+    # Depths 0-3 verify spans of up to 4 tokens with the kernels this release tested; 4-7 take another path.
+    depth = integer("FACTHHORIUM_DRAFT_DEPTH", execution.get("draft_depth", 0), 0, 3)
+    return {
+        "preset": preset,
+        "service": presets[preset]["service"] if vision == "on" else "text",
+        "context": context,
+        "tested_context": execution["context_capacity"],
+        "vision": vision,
+        "draft_depth": depth,
+        "max_tokens": max_tokens,
+    }
+
+
+def deployment(settings):
+    """The Loom deployment document: the card's preset plus the settings that override it."""
+    return {
+        "name": MODEL_ID,
+        "model": {"path": str(MODEL_CARD), "preset": settings["preset"], "service": settings["service"]},
+        "definition": {
+            "kind": "text",
+            "context_capacity": settings["context"],
+            "max_tokens": settings["max_tokens"],
+            "draft_depth": settings["draft_depth"],
+        },
+    }
+
+
+def card_run_tags(card, settings):
+    """The target GGUF name, drafter tag and a settings note for the run header."""
+    weights = "Inkling-2-Mini.gguf"
+    with contextlib.suppress(KeyError, TypeError, IndexError):
+        chosen = card["presets"][settings["preset"]]
+        parameters = card["variants"][chosen["variant"]]["services"]["chat"]["parameters"]
         weights = Path(parameters["model"]["files"][0]["path"]).name
-        depth = int(chosen["execution"].get("draft_depth", 0))
-        if depth > 0 and "draft" in parameters:
-            drafter = f"dspark-d{depth}"
-    return weights, drafter
+    drafter = f"dspark-d{settings['draft_depth']}" if settings["draft_depth"] > 0 else "none"
+    kv = "Q8" if settings["preset"].endswith("-q8") else "FP16"
+    note = (f"preset {settings['preset']}, {kv} global KV, vision {settings['vision']}, "
+            f"max_tokens {settings['max_tokens']}")
+    return weights, drafter, note
 
 
+CARD = json.loads(MODEL_CARD.read_text(encoding="utf-8"))
+# The served model name: the card's id unless the launcher sets another (llama-swap routes on it).
+MODEL_ID = os.environ.get("RATI0_LOOM_MODEL_ID") or CARD["model"]["id"]
+SETTINGS = read_settings(CARD, os.environ)
 # The weights' real path, so llama_log.rs names the model the way it names a
 # llama.cpp run: its `-m` stem, read from the card (Inkling-2-Mini-UD-Q4_K_M).
-WEIGHTS, DRAFTER = card_run_tags(MODEL_CARD, PRESET)
+WEIGHTS, DRAFTER, SETTINGS_NOTE = card_run_tags(CARD, SETTINGS)
 
 # rati0's decode-speed card reads llama-server.log. Loom does not write it, so
 # the relay appends one request's timing there per completion, in llama.cpp's
@@ -101,8 +160,8 @@ def mark_run_start():
     _SPEED["base"] = time.time()
     iso = datetime.now().astimezone().isoformat(timespec="seconds")
     header = (
-        f"\n===== {iso}  start: -m {WEIGHTS} =====\n"
-        f"===== engine=facthhorium@loom drafter={DRAFTER} =====\n"
+        f"\n===== {iso}  start: -m {WEIGHTS} -c {SETTINGS['context']} =====\n"
+        f"===== engine=facthhorium@loom drafter={DRAFTER} · note: {SETTINGS_NOTE} =====\n"
     )
     with contextlib.suppress(OSError):
         with open(LOG_PATH, "a", encoding="utf-8") as handle:
@@ -505,10 +564,12 @@ def exec_loom(path):
         "--parameter_idle_ms=60000",
         "--memory_bytes=26gib",
     ] if light else []
+    # The deployment document sits next to the socket, in the run's temporary directory.
+    document = Path(path).with_name("deployment.json")
+    document.write_text(json.dumps(deployment(SETTINGS), indent=2), encoding="utf-8")
     os.execv(loom, [
         loom,
-        "--model=" + MODEL_CARD,
-        "--preset=" + PRESET,
+        "--model=" + str(document),
         "--device=" + device,
         "--listen=unix:" + path,
         f"--request_body_bytes={REQUEST_BODY_BYTES}",
@@ -576,4 +637,10 @@ if __name__ == "__main__":
     if sys.argv[1] == "--exec-loom":
         exec_loom(sys.argv[2])
     else:
+        print(f"facthhorium: {SETTINGS_NOTE}, context {SETTINGS['context']}, draft depth {SETTINGS['draft_depth']}",
+              file=sys.stderr, flush=True)
+        if SETTINGS["context"] > SETTINGS["tested_context"]:
+            print(f"facthhorium: context {SETTINGS['context']} is above {SETTINGS['tested_context']}, the largest "
+                  f"tested for {SETTINGS['preset']} on a 32 GB machine; long requests can run out of GPU memory",
+                  file=sys.stderr, flush=True)
         asyncio.run(main(int(sys.argv[1])))

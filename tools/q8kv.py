@@ -16,7 +16,7 @@ loads the last, partly written context page whole and masks only the probabiliti
 from the same pool, so in this build they can hold Q8 bytes that read as FP16 Inf/NaN. Its tail-page values
 are forced to 0 for keys past the written count (tools/dmask.py, which the FP16 programs also use).
 
-python3 tools/q8kv.py IN_LLM IN_STORAGE OUT_DIR    (writes OUT_DIR/llm.loom and OUT_DIR/storage.loom)"""
+python3 tools/q8kv.py IN_LLM IN_STORAGE OUT_DIR    (writes OUT_DIR/llm-xl-q8.loom and OUT_DIR/storage-q8.loom)"""
 import os
 import re
 import sys
@@ -239,6 +239,6 @@ llm = '\n'.join(out)
 llm, n_dsp = dmask.mask(llm)
 out_dir = Path(sys.argv[3])
 out_dir.mkdir(parents=True, exist_ok=True)
-(out_dir / 'llm.loom').write_text(llm)
-(out_dir / 'storage.loom').write_text(storage)
+(out_dir / 'llm-xl-q8.loom').write_text(llm)
+(out_dir / 'storage-q8.loom').write_text(storage)
 print('q8kv:', len(helpers), 'access helpers,', n_loads, 'masked span value loads,', n_dsp, 'masked drafter tail value loads')

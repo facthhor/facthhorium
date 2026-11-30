@@ -4,7 +4,7 @@ Works on the v0.3 (FP16 KV) and v0.4 (Q8 KV) programs; the expert kernels are th
 The two GGUFs differ in one tensor family only: blk.20-23.ffn_gate_up_exps (the last four coda layers,
 program layers 44-47) is Q5_K in K_M and Q8_0 in XL. Everything else is byte-for-byte the same format.
 
-This patch, applied to program/llm.loom:
+This patch, applied to an XL program (program/llm-xl-q8.loom or program/llm-xl-f16.loom):
   1. adds g_moe_ggu_q5_k_fused_f16o_k2304_m128i / _s64i: upstream's bucketed prefill gate-up GEMMs with the
      Q8_0 weight loader replaced by v0.2's software-pipelined 16-value Q5_K loader (same carried
      header/qs/qh words, same f16 fma dequant as v0.2's g_moe_ggu_q5_k_fused_k2304);

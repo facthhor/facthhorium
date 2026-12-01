@@ -2,20 +2,45 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const imageLimit = 16; // program/control.loom, chat_image_limits
-// Trim in batches so the request prefix stays byte-identical between trims and
-// Loom's prefix cache keeps hitting. Dropping one image per new screenshot would
-// change early history on every turn and force a full re-prefill.
-const batch = 8;
+// Base64 image bytes per request. The relay and Loom accept request bodies up to
+// 32 MiB (server.py, REQUEST_BODY_BYTES); the rest is room for the text.
+export const byteBudget = 24 * 1024 * 1024;
+// One budget covers both limits: every image counts as at least this many bytes,
+// so 16 small screenshots fill it exactly.
+const imageFloor = byteBudget / imageLimit;
+// Trim whole runs of half the budget (8 small screenshots) so the request prefix
+// stays byte-identical between trims and Loom's prefix cache keeps hitting.
+// Dropping one image per new screenshot would change early history on every
+// turn and force a full re-prefill.
+const run = byteBudget / 2;
 const routes = new Set([
   "inkling-2-facthhorium", "inkling-preview", "inkling-2-mini-loom", "inkling-2-mini-256k-vision",
 ]);
-const observationTools = new Set(["look", "computer_capture", "computer_wait", "computer_input"]);
+const observationTools = new Set([
+  "look", "computer_capture", "computer_wait", "computer_input", "browser_capture", "browser_action",
+]);
 
-// Images to drop for a request holding `total` images. Constant across each run
-// of `batch` new images, and always leaves between 8 and 15 kept.
-export function dropCount(total: number): number {
-  if (total <= imageLimit) return 0;
-  return Math.floor((total - (imageLimit - batch)) / batch) * batch;
+// How many of the oldest droppable images to drop. `sizes` are the droppable
+// images' base64 lengths, oldest first; `fixed` those of the images that stay
+// (user attachments, other tools, the current tool results). Each droppable
+// image belongs to run floor(counted bytes before it / run). New images only
+// extend the list, so the runs never move; whole runs go, oldest first, until
+// the rest fits. The count stays the same until the total crosses another run.
+export function dropCount(sizes: number[], fixed: number[]): number {
+  const counted = (size: number) => Math.max(size, imageFloor);
+  let total = 0;
+  for (const size of [...sizes, ...fixed]) total += counted(size);
+  let offset = 0;
+  let count = 0;
+  while (total > byteBudget && count < sizes.length) {
+    const current = Math.floor(offset / run);
+    while (count < sizes.length && Math.floor(offset / run) === current) {
+      offset += counted(sizes[count]);
+      total -= counted(sizes[count]);
+      count++;
+    }
+  }
+  return count;
 }
 
 export default function facthhoriumImages(pi: ExtensionAPI) {
@@ -24,17 +49,20 @@ export default function facthhoriumImages(pi: ExtensionAPI) {
     const messages = event.messages;
     let current = messages.length;
     while (current && messages[current - 1].role === "toolResult") current--;
+    const droppable = (message: (typeof messages)[number], index: number) =>
+      index < current && message.role === "toolResult" && observationTools.has(message.toolName);
 
-    let total = 0;
-    for (const message of messages) {
-      if (!("content" in message) || !Array.isArray(message.content)) continue;
-      total += message.content.filter(block => block.type === "image").length;
-    }
-    let excess = dropCount(total);
+    const sizes: number[] = [];
+    const fixed: number[] = [];
+    messages.forEach((message, index) => {
+      if (!("content" in message) || !Array.isArray(message.content)) return;
+      for (const block of message.content)
+        if (block.type === "image") (droppable(message, index) ? sizes : fixed).push(block.data.length);
+    });
+    let excess = dropCount(sizes, fixed);
     if (!excess) return;
     const limited = messages.map((message, index) => {
-      if (!excess || index >= current || message.role !== "toolResult" ||
-          !observationTools.has(message.toolName)) return message;
+      if (!excess || message.role !== "toolResult" || !droppable(message, index)) return message;
       let removed = 0;
       const content = message.content.filter(block => {
         if (block.type !== "image" || !excess) return true;

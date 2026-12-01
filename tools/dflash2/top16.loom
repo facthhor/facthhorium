@@ -1,0 +1,110 @@
+kernel.def export("g_df2_top_tiles") @g_df2_top_tiles(%t: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%t, %c256, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%ta: index, %metadata: buffer, %logits: buffer, %tiles: buffer) {
+  %t = index.assume %ta [range(%ta, 1, 8192)] : index
+  %r = kernel.workgroup.id<x> : index
+  %row = index.assume %r [lt(%r, %t)] : index
+  %g = kernel.workgroup.id<y> : index
+  %tile = index.assume %g [range(%g, 0, 255)] : index
+  %l = kernel.workitem.id<x> : index
+  %lane = index.assume %l [range(%l, 0, 255)] : index
+  %z = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c256 = index.constant 256 : index
+  %col = index.madd %tile, %c256, %lane : index
+  %id = index.cast %col : index to i32
+  %lv = buffer.view %logits[%z] : buffer -> view<[%t]x256x256xf32>
+  %tv = buffer.view %tiles[%z] : buffer -> view<[%t]x256x16x2xi32>
+  %header = buffer.view %metadata[%z] : buffer -> view<4xi32>
+  %count = view.load %header[0] : view<4xi32> -> i32
+  %cb = scalar.assume %count [range(%count, 0, 1024)] : i32
+  %blocks = index.cast %cb : i32 to index
+  %eight = index.constant 8 : index
+  %limit = index.mul %blocks, %eight : index
+  %live = index.cmp ult, %row, %limit : index
+  %rel = index.rem %row, %eight : index
+  %draft = index.cmp ne, %rel, %c0 : index
+  %wanted = scalar.andi %live, %draft : i1
+  scf.if %wanted {
+    %score = view.load %lv[%row, %tile, %lane] : view<[%t]x256x256xf32> -> f32
+    %big = scalar.constant 2147483647 : i32
+    %low = scalar.constant -3.4e38 : f32
+    %lead = index.cmp eq, %lane, %c0 : index
+    %last = scf.for %j = [%c0 to %c16 step %c1](%v = %score : f32) -> (f32) {
+      %best = kernel.workgroup.reduce<maxnumf> %v : f32
+      %equal = scalar.cmpf oeq, %v, %best : f32
+      %choice = scf.select %equal, %id, %big : i32
+      %winner = kernel.workgroup.reduce<minsi> %choice : i32
+      scf.if %lead {
+        %bits = scalar.bitcast %best : f32 to i32
+        view.store %bits, %tv[%row, %tile, %j, 0] : i32, view<[%t]x256x16x2xi32>
+        view.store %winner, %tv[%row, %tile, %j, 1] : i32, view<[%t]x256x16x2xi32>
+      }
+      %won = scalar.cmpi eq, %id, %winner : i32
+      %next = scf.select %won, %low, %v : f32
+      scf.yield %next : f32
+    }
+  }
+  kernel.return
+}
+
+kernel.def export("g_df2_top_merge") @g_df2_top_merge(%t: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%t, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%ta: index, %metadata: buffer, %tiles: buffer, %candidates: buffer) {
+  %t = index.assume %ta [range(%ta, 1, 8192)] : index
+  %r = kernel.workgroup.id<x> : index
+  %row = index.assume %r [lt(%r, %t)] : index
+  %l = kernel.workitem.id<x> : index
+  %tile = index.assume %l [range(%l, 0, 255)] : index
+  %z = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %big = scalar.constant 2147483647 : i32
+  %tv = buffer.view %tiles[%z] : buffer -> view<[%t]x256x16x2xi32>
+  %cv = buffer.view %candidates[%z] : buffer -> view<[%t]x16x2xi32>
+  %map = global.load @dsp_head_map : buffer
+  %mv = buffer.view %map[%z] : buffer -> view<65536xi32>
+  %lead = index.cmp eq, %tile, %c0 : index
+  %header = buffer.view %metadata[%z] : buffer -> view<4xi32>
+  %count = view.load %header[0] : view<4xi32> -> i32
+  %cb = scalar.assume %count [range(%count, 0, 1024)] : i32
+  %blocks = index.cast %cb : i32 to index
+  %eight = index.constant 8 : index
+  %limit = index.mul %blocks, %eight : index
+  %live = index.cmp ult, %row, %limit : index
+  %rel = index.rem %row, %eight : index
+  %draft = index.cmp ne, %rel, %c0 : index
+  %wanted = scalar.andi %live, %draft : i1
+  scf.if %wanted {
+    %final = scf.for %j = [%c0 to %c16 step %c1](%cursor = %c0 : index) -> (index) {
+      %at = index.assume %cursor [range(%cursor, 0, 15)] : index
+      %bits = view.load %tv[%row, %tile, %at, 0] : view<[%t]x256x16x2xi32> -> i32
+      %v = scalar.bitcast %bits : i32 to f32
+      %id = view.load %tv[%row, %tile, %at, 1] : view<[%t]x256x16x2xi32> -> i32
+      %best = kernel.workgroup.reduce<maxnumf> %v : f32
+      %ok = scalar.cmpf oeq, %v, %best : f32
+      %choice = scf.select %ok, %id, %big : i32
+      %winner = kernel.workgroup.reduce<minsi> %choice : i32
+      scf.if %lead {
+        %b = scalar.assume %winner [range(%winner, 0, 65535)] : i32
+        %i = index.cast %b : i32 to index
+        %token = view.load %mv[%i] : view<65536xi32> -> i32
+        %u = scalar.bitcast %best : f32 to i32
+        view.store %u, %cv[%row, %j, 0] : i32, view<[%t]x16x2xi32>
+        view.store %token, %cv[%row, %j, 1] : i32, view<[%t]x16x2xi32>
+      }
+      %won = scalar.cmpi eq, %id, %winner : i32
+      %inc = index.add %at, %c1 : index
+      %next = scf.select %won, %inc, %at : index
+      scf.yield %next : index
+    }
+  }
+  kernel.return
+}

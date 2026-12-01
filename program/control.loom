@@ -416,7 +416,7 @@ func.def public @chat_reasoning() -> (i32, i32, i32) {
 
 func.def public @chat_image_limits() -> (i64, i64, i64, i64, i64) {
   %maximum_count = scalar.constant 16 : i64
-  %compressed_bytes = scalar.constant 1048576 : i64
+  %compressed_bytes = scalar.constant 8388608 : i64
   %width = scalar.constant 4096 : i64
   %height = scalar.constant 4096 : i64
   %pixels = scalar.constant 16777216 : i64
@@ -638,7 +638,7 @@ func.def @last_user(%request: buffer, %begin: i64, %length: i64) -> (i64) {
 // reasoning_effort, else chat_template_kwargs.reasoning_effort, else the template's default effort.
 global.rodata.def @reasoning_separator = bytes("")
 
-global.rodata.def @reasoning_default = bytes("302e3939")
+global.rodata.def @reasoning_default = bytes("302e39")
 
 global.rodata.def @reasoning_name_0 = bytes("6e6f6e65")
 
@@ -3868,6 +3868,561 @@ func.def @json_value_end(%text: buffer, %begin: offset, %end: offset) -> (offset
   func.return %result : offset
 }
 
+// ---- Tool-call JSON check (v0.4.1) ----
+// The runtime's members parser fails the whole request on malformed JSON ("missing object }"),
+// so a model's slip in one tool call used to kill the turn. @jv_valid accepts a subset of what
+// that parser accepts: its grammar (trailing commas allowed, 128 nesting levels, its number,
+// string and escape rules) with JSON whitespace only, no comments and no byte-order mark, and
+// well-formed UTF-8 in strings. Bodies it rejects never reach the strict parser; parse_tools
+// builds the call from them leniently (@ink_lenient_call) and the client sees the raw arguments.
+
+global.rodata.def @jv_k_name = bytes("226e616d6522")
+global.rodata.def @jv_k_args = bytes("226172677322")
+global.rodata.def @jv_k_arguments = bytes("22617267756d656e747322")
+global.rodata.def @jv_fallback_name = bytes("6d616c666f726d65645f746f6f6c5f63616c6c")
+
+// First position >= %from that is not JSON whitespace (space, tab, newline, carriage return).
+func.def inline @jv_space(%text: buffer, %from: offset, %end: offset) -> (offset) {
+  %c1 = index.constant 1 : offset
+  %false = scalar.constant false : i1
+  %space = scalar.constant 32 : i32
+  %tab = scalar.constant 9 : i32
+  %newline = scalar.constant 10 : i32
+  %return = scalar.constant 13 : i32
+  %result = scf.while(%position = %from : offset) -> (offset) {
+    %inside = index.cmp ult, %position, %end : offset
+    %blank = scf.if %inside -> (i1) {
+      %byte = buffer.load.i8.u %text[%position]
+      %is_space = scalar.cmpi eq, %byte, %space : i32
+      %is_tab = scalar.cmpi eq, %byte, %tab : i32
+      %is_newline = scalar.cmpi eq, %byte, %newline : i32
+      %is_return = scalar.cmpi eq, %byte, %return : i32
+      %a = scalar.ori %is_space, %is_tab : i1
+      %b = scalar.ori %is_newline, %is_return : i1
+      %any = scalar.ori %a, %b : i1
+      scf.yield %any : i1
+    } else {
+      scf.yield %false : i1
+    }
+    scf.condition %blank, %position : i1, offset
+  } do(%position: offset) {
+    %next = index.add %position, %c1 : offset
+    scf.yield %next : offset
+  }
+  func.return %result : offset
+}
+
+func.def inline @jv_digit(%text: buffer, %position: offset, %end: offset) -> (i1) {
+  %inside = index.cmp ult, %position, %end : offset
+  %result = scf.if %inside -> (i1) {
+    %byte = buffer.load.i8.u %text[%position]
+    %zero = scalar.constant 48 : i32
+    %nine = scalar.constant 57 : i32
+    %low = scalar.cmpi uge, %byte, %zero : i32
+    %high = scalar.cmpi ule, %byte, %nine : i32
+    %digit = scalar.andi %low, %high : i1
+    scf.yield %digit : i1
+  } else {
+    %false = scalar.constant false : i1
+    scf.yield %false : i1
+  }
+  func.return %result : i1
+}
+
+func.def inline @jv_digits(%text: buffer, %from: offset, %end: offset) -> (offset) {
+  %c1 = index.constant 1 : offset
+  %result = scf.while(%position = %from : offset) -> (offset) {
+    %digit = func.call @jv_digit(%text, %position, %end) : (buffer, offset, offset) -> (i1)
+    scf.condition %digit, %position : i1, offset
+  } do(%position: offset) {
+    %next = index.add %position, %c1 : offset
+    scf.yield %next : offset
+  }
+  func.return %result : offset
+}
+
+// The JSON string whose opening quote is at %at: the position after its closing quote and
+// whether it is valid (the strict parser's escapes, no raw control bytes, RFC 3629 UTF-8).
+func.def @jv_string(%text: buffer, %at: offset, %end: offset) -> (offset, i1) {
+  %c1 = index.constant 1 : offset
+  %zero = scalar.constant 0 : i32
+  %one = scalar.constant 1 : i32
+  %two = scalar.constant 2 : i32
+  %three = scalar.constant 3 : i32
+  %four = scalar.constant 4 : i32
+  %minus_one = scalar.constant -1 : i32
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %quote = scalar.constant 34 : i32
+  %backslash = scalar.constant 92 : i32
+  %slash = scalar.constant 47 : i32
+  %letter_b = scalar.constant 98 : i32
+  %letter_f = scalar.constant 102 : i32
+  %letter_n = scalar.constant 110 : i32
+  %letter_r = scalar.constant 114 : i32
+  %letter_t = scalar.constant 116 : i32
+  %letter_u = scalar.constant 117 : i32
+  %digit_0 = scalar.constant 48 : i32
+  %digit_9 = scalar.constant 57 : i32
+  %lower_a = scalar.constant 97 : i32
+  %upper_a = scalar.constant 65 : i32
+  %upper_f = scalar.constant 70 : i32
+  %space = scalar.constant 32 : i32
+  %x80 = scalar.constant 128 : i32
+  %x8f = scalar.constant 143 : i32
+  %x90 = scalar.constant 144 : i32
+  %x9f = scalar.constant 159 : i32
+  %xa0 = scalar.constant 160 : i32
+  %xbf = scalar.constant 191 : i32
+  %xc2 = scalar.constant 194 : i32
+  %xdf = scalar.constant 223 : i32
+  %xe0 = scalar.constant 224 : i32
+  %xe1 = scalar.constant 225 : i32
+  %xed = scalar.constant 237 : i32
+  %xef = scalar.constant 239 : i32
+  %xf0 = scalar.constant 240 : i32
+  %xf1 = scalar.constant 241 : i32
+  %xf3 = scalar.constant 243 : i32
+  %xf4 = scalar.constant 244 : i32
+  %start = index.add %at, %c1 : offset
+  // mode 0: plain text, 1: after a backslash, 2: %count hex digits due, 3: %count UTF-8
+  // continuation bytes due, the next one in [%lo, %hi].
+  %stop, %mode_out, %count_out, %lo_out, %hi_out, %closed, %bad = scf.while(%p = %start : offset, %mode = %zero : i32, %count = %zero : i32, %lo = %x80 : i32, %hi = %xbf : i32, %done = %false : i1, %fail = %false : i1) -> (offset, i32, i32, i32, i32, i1, i1) {
+    %inside = index.cmp ult, %p, %end : offset
+    %ended = scalar.ori %done, %fail : i1
+    %open = scalar.xori %ended, %true : i1
+    %go = scalar.andi %inside, %open : i1
+    scf.condition %go, %p, %mode, %count, %lo, %hi, %done, %fail : i1, offset, i32, i32, i32, i32, i1, i1
+  } do(%p: offset, %mode: i32, %count: i32, %lo: i32, %hi: i32, %done: i1, %fail: i1) {
+    %byte = buffer.load.i8.u %text[%p]
+    %in_plain = scalar.cmpi eq, %mode, %zero : i32
+    %in_escape = scalar.cmpi eq, %mode, %one : i32
+    %in_hex = scalar.cmpi eq, %mode, %two : i32
+    %counted = scalar.addi %count, %minus_one : i32
+    %last = scalar.cmpi eq, %counted, %zero : i32
+    // Mode 3: one continuation byte.
+    %c_low = scalar.cmpi uge, %byte, %lo : i32
+    %c_high = scalar.cmpi ule, %byte, %hi : i32
+    %c_ok = scalar.andi %c_low, %c_high : i1
+    %c_mode = scf.select %last, %zero, %three : i32
+    // Mode 2: one hex digit.
+    %d_low = scalar.cmpi uge, %byte, %digit_0 : i32
+    %d_high = scalar.cmpi ule, %byte, %digit_9 : i32
+    %is_dec = scalar.andi %d_low, %d_high : i1
+    %l_low = scalar.cmpi uge, %byte, %lower_a : i32
+    %l_high = scalar.cmpi ule, %byte, %letter_f : i32
+    %is_lower = scalar.andi %l_low, %l_high : i1
+    %u_low = scalar.cmpi uge, %byte, %upper_a : i32
+    %u_high = scalar.cmpi ule, %byte, %upper_f : i32
+    %is_upper = scalar.andi %u_low, %u_high : i1
+    %hex_a = scalar.ori %is_dec, %is_lower : i1
+    %is_hex = scalar.ori %hex_a, %is_upper : i1
+    %h_mode = scf.select %last, %zero, %two : i32
+    // Mode 1: the escaped character.
+    %e_quote = scalar.cmpi eq, %byte, %quote : i32
+    %e_backslash = scalar.cmpi eq, %byte, %backslash : i32
+    %e_slash = scalar.cmpi eq, %byte, %slash : i32
+    %e_b = scalar.cmpi eq, %byte, %letter_b : i32
+    %e_f = scalar.cmpi eq, %byte, %letter_f : i32
+    %e_n = scalar.cmpi eq, %byte, %letter_n : i32
+    %e_r = scalar.cmpi eq, %byte, %letter_r : i32
+    %e_t = scalar.cmpi eq, %byte, %letter_t : i32
+    %e_u = scalar.cmpi eq, %byte, %letter_u : i32
+    %e1 = scalar.ori %e_quote, %e_backslash : i1
+    %e2 = scalar.ori %e_slash, %e_b : i1
+    %e3 = scalar.ori %e_f, %e_n : i1
+    %e4 = scalar.ori %e_r, %e_t : i1
+    %e12 = scalar.ori %e1, %e2 : i1
+    %e34 = scalar.ori %e3, %e4 : i1
+    %e_simple = scalar.ori %e12, %e34 : i1
+    %e_ok = scalar.ori %e_simple, %e_u : i1
+    %e_mode = scf.select %e_u, %two, %zero : i32
+    %e_count = scf.select %e_u, %four, %zero : i32
+    // Mode 0: a plain byte.
+    %p_quote = scalar.cmpi eq, %byte, %quote : i32
+    %p_backslash = scalar.cmpi eq, %byte, %backslash : i32
+    %p_control = scalar.cmpi ult, %byte, %space : i32
+    %p_ascii = scalar.cmpi ult, %byte, %x80 : i32
+    %lead2_low = scalar.cmpi uge, %byte, %xc2 : i32
+    %lead2_high = scalar.cmpi ule, %byte, %xdf : i32
+    %lead2 = scalar.andi %lead2_low, %lead2_high : i1
+    %is_e0 = scalar.cmpi eq, %byte, %xe0 : i32
+    %is_ed = scalar.cmpi eq, %byte, %xed : i32
+    %lead3_low = scalar.cmpi uge, %byte, %xe1 : i32
+    %lead3_high = scalar.cmpi ule, %byte, %xef : i32
+    %lead3_range = scalar.andi %lead3_low, %lead3_high : i1
+    %lead3 = scalar.ori %lead3_range, %is_e0 : i1
+    %is_f0 = scalar.cmpi eq, %byte, %xf0 : i32
+    %is_f4 = scalar.cmpi eq, %byte, %xf4 : i32
+    %lead4_low = scalar.cmpi uge, %byte, %xf1 : i32
+    %lead4_high = scalar.cmpi ule, %byte, %xf3 : i32
+    %lead4_range = scalar.andi %lead4_low, %lead4_high : i1
+    %lead4_a = scalar.ori %lead4_range, %is_f0 : i1
+    %lead4 = scalar.ori %lead4_a, %is_f4 : i1
+    %multi_a = scalar.ori %lead2, %lead3 : i1
+    %multi = scalar.ori %multi_a, %lead4 : i1
+    %non_ascii = scalar.xori %p_ascii, %true : i1
+    %not_multi = scalar.xori %multi, %true : i1
+    %bad_lead = scalar.andi %non_ascii, %not_multi : i1
+    %p_fail = scalar.ori %p_control, %bad_lead : i1
+    %p_mode_a = scf.select %multi, %three, %zero : i32
+    %p_mode = scf.select %p_backslash, %one, %p_mode_a : i32
+    %p_count_a = scf.select %lead4, %three, %zero : i32
+    %p_count_b = scf.select %lead3, %two, %p_count_a : i32
+    %p_count = scf.select %lead2, %one, %p_count_b : i32
+    %p_lo_a = scf.select %is_f0, %x90, %x80 : i32
+    %p_lo = scf.select %is_e0, %xa0, %p_lo_a : i32
+    %p_hi_a = scf.select %is_f4, %x8f, %xbf : i32
+    %p_hi = scf.select %is_ed, %x9f, %p_hi_a : i32
+    // Select by mode.
+    %not_ok_c = scalar.xori %c_ok, %true : i1
+    %not_hex = scalar.xori %is_hex, %true : i1
+    %not_esc = scalar.xori %e_ok, %true : i1
+    %m_hex = scf.select %in_hex, %h_mode, %c_mode : i32
+    %m_esc = scf.select %in_escape, %e_mode, %m_hex : i32
+    %next_mode = scf.select %in_plain, %p_mode, %m_esc : i32
+    %n_hex = scf.select %in_hex, %counted, %counted : i32
+    %n_esc = scf.select %in_escape, %e_count, %n_hex : i32
+    %next_count = scf.select %in_plain, %p_count, %n_esc : i32
+    %next_lo = scf.select %in_plain, %p_lo, %x80 : i32
+    %next_hi = scf.select %in_plain, %p_hi, %xbf : i32
+    %f_hex = scf.select %in_hex, %not_hex, %not_ok_c : i1
+    %f_esc = scf.select %in_escape, %not_esc, %f_hex : i1
+    %next_fail = scf.select %in_plain, %p_fail, %f_esc : i1
+    %next_done = scalar.andi %in_plain, %p_quote : i1
+    %next = index.add %p, %c1 : offset
+    scf.yield %next, %next_mode, %next_count, %next_lo, %next_hi, %next_done, %next_fail : offset, i32, i32, i32, i32, i1, i1
+  }
+  %clean = scalar.xori %bad, %true : i1
+  %ok = scalar.andi %closed, %clean : i1
+  func.return %stop, %ok : offset, i1
+}
+
+// The JSON number at %at, in the strict parser's grammar: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?
+func.def @jv_number(%text: buffer, %at: offset, %end: offset) -> (offset, i1) {
+  %c1 = index.constant 1 : offset
+  %true = scalar.constant true : i1
+  %minus = scalar.constant 45 : i32
+  %plus = scalar.constant 43 : i32
+  %zero_char = scalar.constant 48 : i32
+  %dot = scalar.constant 46 : i32
+  %lower_e = scalar.constant 101 : i32
+  %upper_e = scalar.constant 69 : i32
+  %has_minus = func.call @byte_is(%text, %at, %end, %minus) : (buffer, offset, offset, i32) -> (i1)
+  %after_minus = index.add %at, %c1 : offset
+  %p0 = scf.select %has_minus, %after_minus, %at : offset
+  %leading_zero = func.call @byte_is(%text, %p0, %end, %zero_char) : (buffer, offset, offset, i32) -> (i1)
+  %leading_digit = func.call @jv_digit(%text, %p0, %end) : (buffer, offset, offset) -> (i1)
+  %after_zero = index.add %p0, %c1 : offset
+  %after_digits = func.call @jv_digits(%text, %p0, %end) : (buffer, offset, offset) -> (offset)
+  %p1 = scf.select %leading_zero, %after_zero, %after_digits : offset
+  %has_dot = func.call @byte_is(%text, %p1, %end, %dot) : (buffer, offset, offset, i32) -> (i1)
+  %after_dot = index.add %p1, %c1 : offset
+  %fraction_digit = func.call @jv_digit(%text, %after_dot, %end) : (buffer, offset, offset) -> (i1)
+  %after_fraction = func.call @jv_digits(%text, %after_dot, %end) : (buffer, offset, offset) -> (offset)
+  %p2 = scf.select %has_dot, %after_fraction, %p1 : offset
+  %has_lower_e = func.call @byte_is(%text, %p2, %end, %lower_e) : (buffer, offset, offset, i32) -> (i1)
+  %has_upper_e = func.call @byte_is(%text, %p2, %end, %upper_e) : (buffer, offset, offset, i32) -> (i1)
+  %has_exponent = scalar.ori %has_lower_e, %has_upper_e : i1
+  %after_e = index.add %p2, %c1 : offset
+  %sign_plus = func.call @byte_is(%text, %after_e, %end, %plus) : (buffer, offset, offset, i32) -> (i1)
+  %sign_minus = func.call @byte_is(%text, %after_e, %end, %minus) : (buffer, offset, offset, i32) -> (i1)
+  %has_sign = scalar.ori %sign_plus, %sign_minus : i1
+  %after_sign = index.add %after_e, %c1 : offset
+  %exponent_start = scf.select %has_sign, %after_sign, %after_e : offset
+  %exponent_digit = func.call @jv_digit(%text, %exponent_start, %end) : (buffer, offset, offset) -> (i1)
+  %after_exponent = func.call @jv_digits(%text, %exponent_start, %end) : (buffer, offset, offset) -> (offset)
+  %p3 = scf.select %has_exponent, %after_exponent, %p2 : offset
+  %no_dot = scalar.xori %has_dot, %true : i1
+  %no_exponent = scalar.xori %has_exponent, %true : i1
+  %fraction_ok = scalar.ori %no_dot, %fraction_digit : i1
+  %exponent_ok = scalar.ori %no_exponent, %exponent_digit : i1
+  %integer_ok = scalar.ori %leading_zero, %leading_digit : i1
+  %ok_a = scalar.andi %integer_ok, %fraction_ok : i1
+  %ok = scalar.andi %ok_a, %exponent_ok : i1
+  func.return %p3, %ok : offset, i1
+}
+
+// true, false or null at %at (whose first byte is t, f or n).
+func.def @jv_keyword(%text: buffer, %at: offset, %end: offset) -> (offset, i1) {
+  %letter_t = scalar.constant 116 : i32
+  %letter_f = scalar.constant 102 : i32
+  %json_true = global.load @json_true : buffer
+  %json_false = global.load @json_false : buffer
+  %json_null = global.load @json_null : buffer
+  %byte = buffer.load.i8.u %text[%at]
+  %is_t = scalar.cmpi eq, %byte, %letter_t : i32
+  %is_f = scalar.cmpi eq, %byte, %letter_f : i32
+  %word_a = scf.select %is_f, %json_false, %json_null : buffer
+  %word = scf.select %is_t, %json_true, %word_a : buffer
+  %length = buffer.length %word
+  %stop = index.add %at, %length : offset
+  %fits = index.cmp ule, %stop, %end : offset
+  %same = scf.if %fits -> (i1) {
+    %match = func.call @starts_at(%text, %at, %word) : (buffer, offset, buffer) -> (i1)
+    scf.yield %match : i1
+  } else {
+    %false = scalar.constant false : i1
+    scf.yield %false : i1
+  }
+  func.return %stop, %same : offset, i1
+}
+
+// Whether [%begin, %end) is one JSON object or array that the strict members parser accepts.
+func.def @jv_valid(%text: buffer, %begin: offset, %end: offset) -> (i1) {
+  %c0 = index.constant 0 : offset
+  %c1 = index.constant 1 : offset
+  %c128 = index.constant 128 : offset
+  %c136 = index.constant 136 : offset
+  %true = scalar.constant true : i1
+  %false = scalar.constant false : i1
+  %zero = scalar.constant 0 : i32
+  %object_tag = scalar.constant 1 : i32
+  %array_tag = scalar.constant 2 : i32
+  // States: 0 value, 1 value or ], 2 key or }, 3 colon, 4 after a value, 5 done, 6 failed.
+  %s_value = scalar.constant 0 : i32
+  %s_value_or_close = scalar.constant 1 : i32
+  %s_key_or_close = scalar.constant 2 : i32
+  %s_colon = scalar.constant 3 : i32
+  %s_after = scalar.constant 4 : i32
+  %s_done = scalar.constant 5 : i32
+  %s_failed = scalar.constant 6 : i32
+  %quote = scalar.constant 34 : i32
+  %open_brace = scalar.constant 123 : i32
+  %close_brace = scalar.constant 125 : i32
+  %open_bracket = scalar.constant 91 : i32
+  %close_bracket = scalar.constant 93 : i32
+  %colon = scalar.constant 58 : i32
+  %comma = scalar.constant 44 : i32
+  %minus = scalar.constant 45 : i32
+  %letter_t = scalar.constant 116 : i32
+  %letter_f = scalar.constant 102 : i32
+  %letter_n = scalar.constant 110 : i32
+  %digit_0 = scalar.constant 48 : i32
+  %digit_9 = scalar.constant 57 : i32
+  %stack = buffer.alloca<private> align(1) %c136 : buffer
+  %first = func.call @jv_space(%text, %begin, %end) : (buffer, offset, offset) -> (offset)
+  %starts_object = func.call @byte_is(%text, %first, %end, %open_brace) : (buffer, offset, offset, i32) -> (i1)
+  %starts_array = func.call @byte_is(%text, %first, %end, %open_bracket) : (buffer, offset, offset, i32) -> (i1)
+  %container = scalar.ori %starts_object, %starts_array : i1
+  %start_state = scf.select %container, %s_value, %s_failed : i32
+  %final_p, %final_state, %final_depth = scf.while(%p = %first : offset, %state = %start_state : i32, %depth = %c0 : offset) -> (offset, i32, offset) {
+    %running = scalar.cmpi ult, %state, %s_done : i32
+    scf.condition %running, %p, %state, %depth : i1, offset, i32, offset
+  } do(%p: offset, %state: i32, %depth: offset) {
+    %q = func.call @jv_space(%text, %p, %end) : (buffer, offset, offset) -> (offset)
+    %at_end = index.cmp uge, %q, %end : offset
+    %np, %ns, %nd = scf.if %at_end -> (offset, i32, offset) {
+      scf.yield %q, %s_failed, %depth : offset, i32, offset
+    } else {
+      %byte = buffer.load.i8.u %text[%q]
+      %q1 = index.add %q, %c1 : offset
+      %is_quote = scalar.cmpi eq, %byte, %quote : i32
+      %is_open_brace = scalar.cmpi eq, %byte, %open_brace : i32
+      %is_open_bracket = scalar.cmpi eq, %byte, %open_bracket : i32
+      %is_close_brace = scalar.cmpi eq, %byte, %close_brace : i32
+      %is_close_bracket = scalar.cmpi eq, %byte, %close_bracket : i32
+      %is_colon = scalar.cmpi eq, %byte, %colon : i32
+      %is_comma = scalar.cmpi eq, %byte, %comma : i32
+      %is_minus = scalar.cmpi eq, %byte, %minus : i32
+      %d_low = scalar.cmpi uge, %byte, %digit_0 : i32
+      %d_high = scalar.cmpi ule, %byte, %digit_9 : i32
+      %is_digit = scalar.andi %d_low, %d_high : i1
+      %is_number = scalar.ori %is_minus, %is_digit : i1
+      %is_t = scalar.cmpi eq, %byte, %letter_t : i32
+      %is_f = scalar.cmpi eq, %byte, %letter_f : i32
+      %is_n = scalar.cmpi eq, %byte, %letter_n : i32
+      %kw_a = scalar.ori %is_t, %is_f : i1
+      %is_keyword = scalar.ori %kw_a, %is_n : i1
+      %st_value = scalar.cmpi eq, %state, %s_value : i32
+      %st_value_or_close = scalar.cmpi eq, %state, %s_value_or_close : i32
+      %st_key = scalar.cmpi eq, %state, %s_key_or_close : i32
+      %st_colon = scalar.cmpi eq, %state, %s_colon : i32
+      %st_after = scalar.cmpi eq, %state, %s_after : i32
+      %wants_value = scalar.ori %st_value, %st_value_or_close : i1
+      %has_depth = index.cmp ugt, %depth, %c0 : offset
+      %top = scf.if %has_depth -> (i32) {
+        %below = index.sub %depth, %c1 : offset
+        %tag = buffer.load.i8.u %stack[%below]
+        scf.yield %tag : i32
+      } else {
+        scf.yield %zero : i32
+      }
+      %in_object = scalar.cmpi eq, %top, %object_tag : i32
+      %in_array = scalar.cmpi eq, %top, %array_tag : i32
+      %after_in_array = scalar.andi %st_after, %in_array : i1
+      %after_in_object = scalar.andi %st_after, %in_object : i1
+      %array_end_state = scalar.ori %st_value_or_close, %after_in_array : i1
+      %object_end_state = scalar.ori %st_key, %after_in_object : i1
+      %closes_array = scalar.andi %is_close_bracket, %array_end_state : i1
+      %closes_object = scalar.andi %is_close_brace, %object_end_state : i1
+      %closes = scalar.ori %closes_array, %closes_object : i1
+      %string_state = scalar.ori %wants_value, %st_key : i1
+      %string_here = scalar.andi %is_quote, %string_state : i1
+      %string_end, %string_ok = scf.if %string_here -> (offset, i1) {
+        %e, %o = func.call @jv_string(%text, %q, %end) : (buffer, offset, offset) -> (offset, i1)
+        scf.yield %e, %o : offset, i1
+      } else {
+        scf.yield %q1, %false : offset, i1
+      }
+      %number_here = scalar.andi %is_number, %wants_value : i1
+      %number_end, %number_ok = scf.if %number_here -> (offset, i1) {
+        %e, %o = func.call @jv_number(%text, %q, %end) : (buffer, offset, offset) -> (offset, i1)
+        scf.yield %e, %o : offset, i1
+      } else {
+        scf.yield %q1, %false : offset, i1
+      }
+      %keyword_here = scalar.andi %is_keyword, %wants_value : i1
+      %keyword_end, %keyword_ok = scf.if %keyword_here -> (offset, i1) {
+        %e, %o = func.call @jv_keyword(%text, %q, %end) : (buffer, offset, offset) -> (offset, i1)
+        scf.yield %e, %o : offset, i1
+      } else {
+        scf.yield %q1, %false : offset, i1
+      }
+      %is_open = scalar.ori %is_open_brace, %is_open_bracket : i1
+      %open_here = scalar.andi %is_open, %wants_value : i1
+      %too_deep = index.cmp uge, %depth, %c128 : offset
+      %room = scalar.xori %too_deep, %true : i1
+      %opens = scalar.andi %open_here, %room : i1
+      %colon_ok = scalar.andi %is_colon, %st_colon : i1
+      %comma_a = scalar.andi %is_comma, %st_after : i1
+      %comma_ok = scalar.andi %comma_a, %has_depth : i1
+      scf.if %opens {
+        %tag = scf.select %is_open_brace, %object_tag, %array_tag : i32
+        buffer.store.i8 %tag, %stack[%depth]
+      }
+      %depth_base = scf.select %has_depth, %depth, %c1 : offset
+      %depth_down = index.sub %depth_base, %c1 : offset
+      %depth_up = index.add %depth, %c1 : offset
+      %closed_all = index.cmp eq, %depth_down, %c0 : offset
+      %close_state = scf.select %closed_all, %s_done, %s_after : i32
+      %string_good = scalar.andi %string_here, %string_ok : i1
+      %number_good = scalar.andi %number_here, %number_ok : i1
+      %keyword_good = scalar.andi %keyword_here, %keyword_ok : i1
+      %scalar_a = scalar.ori %number_good, %keyword_good : i1
+      %string_state_next = scf.select %st_key, %s_colon, %s_after : i32
+      %open_state = scf.select %is_open_brace, %s_key_or_close, %s_value_or_close : i32
+      %comma_state = scf.select %in_object, %s_key_or_close, %s_value_or_close : i32
+      %n1 = scf.select %comma_ok, %comma_state, %s_failed : i32
+      %n2 = scf.select %colon_ok, %s_value, %n1 : i32
+      %n3 = scf.select %opens, %open_state, %n2 : i32
+      %n4 = scf.select %scalar_a, %s_after, %n3 : i32
+      %n5 = scf.select %string_good, %string_state_next, %n4 : i32
+      %next_state = scf.select %closes, %close_state, %n5 : i32
+      %pk = scf.select %keyword_here, %keyword_end, %q1 : offset
+      %pn = scf.select %number_here, %number_end, %pk : offset
+      %next_p = scf.select %string_here, %string_end, %pn : offset
+      %da = scf.select %opens, %depth_up, %depth : offset
+      %next_depth = scf.select %closes, %depth_down, %da : offset
+      scf.yield %next_p, %next_state, %next_depth : offset, i32, offset
+    }
+    scf.yield %np, %ns, %nd : offset, i32, offset
+  }
+  %done = scalar.cmpi eq, %final_state, %s_done : i32
+  %tail = func.call @jv_space(%text, %final_p, %end) : (buffer, offset, offset) -> (offset)
+  %clean_tail = index.cmp uge, %tail, %end : offset
+  %result = scalar.andi %done, %clean_tail : i1
+  func.return %result : i1
+}
+
+// One tool call from a body the strict parser would reject, written like parse_tools writes a
+// valid one: the "name" string if it is a valid nonempty string (else malformed_tool_call), and
+// as arguments the raw value after "args" or "arguments" up to its first balanced end (the whole
+// rest when it never balances), or the whole body when neither key is there. The client gets the
+// generated text and can repair it or report a tool error, instead of losing the turn.
+func.def @ink_lenient_call(%response: buffer, %jb: offset, %jend: offset, %output: buffer, %out: offset, %first: i1) -> (offset) {
+  %c1 = index.constant 1 : offset
+  %false = scalar.constant false : i1
+  %comma = scalar.constant 44 : i32
+  %quote = scalar.constant 34 : i32
+  %colon = scalar.constant 58 : i32
+  %record_open = global.load @record_open : buffer
+  %record_middle = global.load @record_middle : buffer
+  %record_close = global.load @record_close : buffer
+  %k_name = global.load @jv_k_name : buffer
+  %k_args = global.load @jv_k_args : buffer
+  %k_arguments = global.load @jv_k_arguments : buffer
+  %fallback = global.load @jv_fallback_name : buffer
+  %separated = scf.if %first -> (offset) {
+    scf.yield %out : offset
+  } else {
+    buffer.store.i8 %comma, %output[%out]
+    %after = index.add %out, %c1 : offset
+    scf.yield %after : offset
+  }
+  %o1 = func.call @tool_append(%output, %separated, %record_open) : (buffer, offset, buffer) -> (offset)
+  %name_at = func.call @find(%response, %jb, %jend, %k_name) : (buffer, offset, offset, buffer) -> (offset)
+  %has_name_key = index.cmp ult, %name_at, %jend : offset
+  %name_ok, %name_begin, %name_end, %after_name = scf.if %has_name_key -> (i1, offset, offset, offset) {
+    %name_key_length = buffer.length %k_name
+    %after_key = index.add %name_at, %name_key_length : offset
+    %p = func.call @jv_space(%response, %after_key, %jend) : (buffer, offset, offset) -> (offset)
+    %has_colon = func.call @byte_is(%response, %p, %jend, %colon) : (buffer, offset, offset, i32) -> (i1)
+    %after_colon = index.add %p, %c1 : offset
+    %v = func.call @jv_space(%response, %after_colon, %jend) : (buffer, offset, offset) -> (offset)
+    %has_quote = func.call @byte_is(%response, %v, %jend, %quote) : (buffer, offset, offset, i32) -> (i1)
+    %s_end, %s_ok = scf.if %has_quote -> (offset, i1) {
+      %e, %o = func.call @jv_string(%response, %v, %jend) : (buffer, offset, offset) -> (offset, i1)
+      scf.yield %e, %o : offset, i1
+    } else {
+      scf.yield %v, %false : offset, i1
+    }
+    %content_begin = index.add %v, %c1 : offset
+    %two_quotes = index.add %content_begin, %c1 : offset
+    %nonempty = index.cmp ugt, %s_end, %two_quotes : offset
+    %ok_a = scalar.andi %has_colon, %has_quote : i1
+    %ok_b = scalar.andi %ok_a, %s_ok : i1
+    %ok = scalar.andi %ok_b, %nonempty : i1
+    %content_end_raw = index.sub %s_end, %c1 : offset
+    %content_end = scf.select %ok, %content_end_raw, %content_begin : offset
+    scf.yield %ok, %content_begin, %content_end, %s_end : i1, offset, offset, offset
+  } else {
+    scf.yield %false, %jb, %jb, %jb : i1, offset, offset, offset
+  }
+  %o2 = scf.if %name_ok -> (offset) {
+    %length = index.sub %name_end, %name_begin : offset
+    buffer.copy %response[%name_begin], %output[%o1], %length
+    %moved = index.add %o1, %length : offset
+    scf.yield %moved : offset
+  } else {
+    %moved = func.call @tool_append(%output, %o1, %fallback) : (buffer, offset, buffer) -> (offset)
+    scf.yield %moved : offset
+  }
+  %o3 = func.call @tool_append(%output, %o2, %record_middle) : (buffer, offset, buffer) -> (offset)
+  %search_from = scf.select %name_ok, %after_name, %jb : offset
+  %args_at = func.call @find(%response, %search_from, %jend, %k_args) : (buffer, offset, offset, buffer) -> (offset)
+  %arguments_at = func.call @find(%response, %search_from, %jend, %k_arguments) : (buffer, offset, offset, buffer) -> (offset)
+  %has_args = index.cmp ult, %args_at, %jend : offset
+  %has_arguments = index.cmp ult, %arguments_at, %jend : offset
+  %args_length = buffer.length %k_args
+  %arguments_length = buffer.length %k_arguments
+  %key_at = scf.select %has_args, %args_at, %arguments_at : offset
+  %key_length = scf.select %has_args, %args_length, %arguments_length : offset
+  %has_key = scalar.ori %has_args, %has_arguments : i1
+  %arg_begin, %arg_end = scf.if %has_key -> (offset, offset) {
+    %after_key = index.add %key_at, %key_length : offset
+    %p = func.call @jv_space(%response, %after_key, %jend) : (buffer, offset, offset) -> (offset)
+    %has_colon = func.call @byte_is(%response, %p, %jend, %colon) : (buffer, offset, offset, i32) -> (i1)
+    %after_colon = index.add %p, %c1 : offset
+    %v = func.call @jv_space(%response, %after_colon, %jend) : (buffer, offset, offset) -> (offset)
+    %has_value = index.cmp ult, %v, %jend : offset
+    %usable = scalar.andi %has_colon, %has_value : i1
+    %value_end = scf.if %usable -> (offset) {
+      %e = func.call @json_value_end(%response, %v, %jend) : (buffer, offset, offset) -> (offset)
+      scf.yield %e : offset
+    } else {
+      scf.yield %jend : offset
+    }
+    %b = scf.select %usable, %v, %jb : offset
+    scf.yield %b, %value_end : offset, offset
+  } else {
+    scf.yield %jb, %jend : offset, offset
+  }
+  %o4 = func.call @json_escape(%response, %arg_begin, %arg_end, %output, %o3) : (buffer, offset, offset, buffer, offset) -> (offset)
+  %o5 = func.call @tool_append(%output, %o4, %record_close) : (buffer, offset, buffer) -> (offset)
+  func.return %o5 : offset
+}
+
 // Parse one or more <|message_model|><name><|content_invoke_tool_json|>{"name":...,"args":{...}}<|end_message|>
 // blocks into OpenAI tool_calls JSON array:
 // [{"type":"function","function":{"name":"...","arguments":"<json string>"}}]
@@ -3932,12 +4487,16 @@ func.def public @parse_tools(%schemas: buffer, %response: buffer, %truncated: i6
       %jl = index.sub %je, %jb : offset
       %jb64 = index.cast %jb : offset to i64
       %jl64 = index.cast %jl : offset to i64
+      // Only bodies @jv_valid accepts reach the strict members parser, which fails the request on
+      // malformed JSON; the rest become a call with the generated text as its arguments.
+      %body_valid = func.call @jv_valid(%response, %jb, %je) : (buffer, offset, offset) -> (i1)
+      %written, %next_first = scf.if %body_valid -> (offset, i1) {
       %fn_f, %nb, %nl, %nt = func.call @json_lookup(%response, %jb64, %jl64, %name_key) : (buffer, i64, i64, buffer) -> (i1, i64, i64, i64)
       %name_str = scalar.cmpi eq, %nt, %string_type : i64
       %name_nonempty = scalar.cmpi ne, %nl, %zero64 : i64
       %name_ok0 = scalar.andi %fn_f, %name_str : i1
       %name_ok = scalar.andi %name_ok0, %name_nonempty : i1
-      %written, %next_first = scf.if %name_ok -> (offset, i1) {
+      %valid_written, %valid_next_first = scf.if %name_ok -> (offset, i1) {
         %fa1, %ab1, %al1, %at1 = func.call @json_lookup(%response, %jb64, %jl64, %args_key) : (buffer, i64, i64, buffer) -> (i1, i64, i64, i64)
         %fa, %ab, %al, %at = scf.if %fa1 -> (i1, i64, i64, i64) {
           scf.yield %fa1, %ab1, %al1, %at1 : i1, i64, i64, i64
@@ -3991,6 +4550,11 @@ func.def public @parse_tools(%schemas: buffer, %response: buffer, %truncated: i6
         scf.yield %o5, %false : offset, i1
       } else {
         scf.yield %out, %first : offset, i1
+      }
+      scf.yield %valid_written, %valid_next_first : offset, i1
+      } else {
+        %lenient = func.call @ink_lenient_call(%response, %jb, %je_text, %output, %out, %first) : (buffer, offset, offset, buffer, offset, i1) -> (offset)
+        scf.yield %lenient, %false : offset, i1
       }
       %after_end = index.add %end_p, %end_len : offset
       %next_pos = scf.select %has_end, %after_end, %raw_end : offset

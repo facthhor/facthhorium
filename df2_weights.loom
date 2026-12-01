@@ -1,0 +1,301 @@
+// Weight policy (the proposal head; draft/prep_weights.py): the listed tensors of the published checkpoint are staged and
+// converted at load by llm_prep_<src>_<dst> (llm.loom); every other tensor keeps its file bytes. No converted
+// checkpoint is written or published.
+
+func.decl import("weights") @input(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64, %offset: i64, %length: i64, %alignment: i64) -> (i64)
+
+func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
+
+func.decl import("prepare") @config_i64(%stage: i32, %key: buffer, %value: i64)
+
+global.rodata.def @root0 = bytes("6c6c6d5f707265705f6466325f7061636b")
+
+global.rodata.def @split_key = bytes("6c6c6d2e707265705f73706c6974")
+
+global.rodata.def @skip_key = bytes("6c6c6d2e707265705f736b6970")
+
+global.rodata.def @blocks_key = bytes("6c6c6d2e707265705f626c6f636b73")
+
+global.rodata.def @input_key = bytes("6c6c6d2e707265705f696e707574")
+
+// "output.weight"
+global.rodata.def @k0 = bytes("6f75747075742e776569676874")
+
+func.def @same(%key: buffer, %name: buffer) -> (i1) {
+  %a = buffer.length %key
+  %b = buffer.length %name
+  %sized = index.cmp eq, %a, %b : offset
+  %result = scf.if %sized -> (i1) {
+    %o = index.constant 0 : offset
+    %order = buffer.compare %key[%o], %name[%o], %b
+    %z = scalar.constant 0 : i32
+    %same = scalar.cmpi eq, %order, %z : i32
+    scf.yield %same : i1
+  } else {
+    %no = scalar.constant false : i1
+    scf.yield %no : i1
+  }
+  func.return %result : i1
+}
+
+global.rodata.def @df0 = bytes("66632e776569676874")
+global.rodata.def @df1 = bytes("73656c6563746f725f68696464656e2e776569676874")
+global.rodata.def @df2 = bytes("626c6b2e302e6174746e5f636f6e765f70726f6a2e776569676874")
+global.rodata.def @df3 = bytes("626c6b2e302e66666e5f636f6e765f70726f6a2e776569676874")
+global.rodata.def @df4 = bytes("626c6b2e302e6174746e5f712e776569676874")
+global.rodata.def @df5 = bytes("626c6b2e302e6174746e5f6b2e776569676874")
+global.rodata.def @df6 = bytes("626c6b2e302e6174746e5f762e776569676874")
+global.rodata.def @df7 = bytes("626c6b2e302e6174746e5f6f75747075742e776569676874")
+global.rodata.def @df8 = bytes("626c6b2e302e66666e5f75702e776569676874")
+global.rodata.def @df9 = bytes("626c6b2e302e66666e5f676174652e776569676874")
+global.rodata.def @df10 = bytes("626c6b2e302e66666e5f646f776e2e776569676874")
+global.rodata.def @df11 = bytes("626c6b2e312e6174746e5f636f6e765f70726f6a2e776569676874")
+global.rodata.def @df12 = bytes("626c6b2e312e66666e5f636f6e765f70726f6a2e776569676874")
+global.rodata.def @df13 = bytes("626c6b2e312e6174746e5f712e776569676874")
+global.rodata.def @df14 = bytes("626c6b2e312e6174746e5f6b2e776569676874")
+global.rodata.def @df15 = bytes("626c6b2e312e6174746e5f762e776569676874")
+global.rodata.def @df16 = bytes("626c6b2e312e6174746e5f6f75747075742e776569676874")
+global.rodata.def @df17 = bytes("626c6b2e312e66666e5f75702e776569676874")
+global.rodata.def @df18 = bytes("626c6b2e312e66666e5f676174652e776569676874")
+global.rodata.def @df19 = bytes("626c6b2e312e66666e5f646f776e2e776569676874")
+global.rodata.def @df20 = bytes("626c6b2e322e6174746e5f636f6e765f70726f6a2e776569676874")
+global.rodata.def @df21 = bytes("626c6b2e322e66666e5f636f6e765f70726f6a2e776569676874")
+global.rodata.def @df22 = bytes("626c6b2e322e6174746e5f712e776569676874")
+global.rodata.def @df23 = bytes("626c6b2e322e6174746e5f6b2e776569676874")
+global.rodata.def @df24 = bytes("626c6b2e322e6174746e5f762e776569676874")
+global.rodata.def @df25 = bytes("626c6b2e322e6174746e5f6f75747075742e776569676874")
+global.rodata.def @df26 = bytes("626c6b2e322e66666e5f75702e776569676874")
+global.rodata.def @df27 = bytes("626c6b2e322e66666e5f676174652e776569676874")
+global.rodata.def @df28 = bytes("626c6b2e322e66666e5f646f776e2e776569676874")
+global.rodata.def @df29 = bytes("626c6b2e332e6174746e5f636f6e765f70726f6a2e776569676874")
+global.rodata.def @df30 = bytes("626c6b2e332e66666e5f636f6e765f70726f6a2e776569676874")
+global.rodata.def @df31 = bytes("626c6b2e332e6174746e5f712e776569676874")
+global.rodata.def @df32 = bytes("626c6b2e332e6174746e5f6b2e776569676874")
+global.rodata.def @df33 = bytes("626c6b2e332e6174746e5f762e776569676874")
+global.rodata.def @df34 = bytes("626c6b2e332e6174746e5f6f75747075742e776569676874")
+global.rodata.def @df35 = bytes("626c6b2e332e66666e5f75702e776569676874")
+global.rodata.def @df36 = bytes("626c6b2e332e66666e5f676174652e776569676874")
+global.rodata.def @df37 = bytes("626c6b2e332e66666e5f646f776e2e776569676874")
+global.rodata.def @df38 = bytes("626c6b2e342e6174746e5f636f6e765f70726f6a2e776569676874")
+global.rodata.def @df39 = bytes("626c6b2e342e66666e5f636f6e765f70726f6a2e776569676874")
+global.rodata.def @df40 = bytes("626c6b2e342e6174746e5f712e776569676874")
+global.rodata.def @df41 = bytes("626c6b2e342e6174746e5f6b2e776569676874")
+global.rodata.def @df42 = bytes("626c6b2e342e6174746e5f762e776569676874")
+global.rodata.def @df43 = bytes("626c6b2e342e6174746e5f6f75747075742e776569676874")
+global.rodata.def @df44 = bytes("626c6b2e342e66666e5f75702e776569676874")
+global.rodata.def @df45 = bytes("626c6b2e342e66666e5f676174652e776569676874")
+global.rodata.def @df46 = bytes("626c6b2e342e66666e5f646f776e2e776569676874")
+
+func.def public @prepare_weight(%key: buffer) -> (i64) {
+  %zero = scalar.constant 0 : i64
+  %outb = scalar.constant 34 : i64
+  %inb = scalar.constant 64 : i64
+  %key0 = global.load @df0 : buffer
+  %match0 = func.call @same(%key, %key0) : (buffer, buffer) -> (i1)
+  %count0 = scalar.constant 663552 : i64
+  %blocks0 = scf.select %match0, %count0, %zero : i64
+  %key1 = global.load @df1 : buffer
+  %match1 = func.call @same(%key, %key1) : (buffer, buffer) -> (i1)
+  %count1 = scalar.constant 18432 : i64
+  %blocks1 = scf.select %match1, %count1, %blocks0 : i64
+  %key2 = global.load @df2 : buffer
+  %match2 = func.call @same(%key, %key2) : (buffer, buffer) -> (i1)
+  %count2 = scalar.constant 41472 : i64
+  %blocks2 = scf.select %match2, %count2, %blocks1 : i64
+  %key3 = global.load @df3 : buffer
+  %match3 = func.call @same(%key, %key3) : (buffer, buffer) -> (i1)
+  %count3 = scalar.constant 41472 : i64
+  %blocks3 = scf.select %match3, %count3, %blocks2 : i64
+  %key4 = global.load @df4 : buffer
+  %match4 = func.call @same(%key, %key4) : (buffer, buffer) -> (i1)
+  %count4 = scalar.constant 294912 : i64
+  %blocks4 = scf.select %match4, %count4, %blocks3 : i64
+  %key5 = global.load @df5 : buffer
+  %match5 = func.call @same(%key, %key5) : (buffer, buffer) -> (i1)
+  %count5 = scalar.constant 73728 : i64
+  %blocks5 = scf.select %match5, %count5, %blocks4 : i64
+  %key6 = global.load @df6 : buffer
+  %match6 = func.call @same(%key, %key6) : (buffer, buffer) -> (i1)
+  %count6 = scalar.constant 73728 : i64
+  %blocks6 = scf.select %match6, %count6, %blocks5 : i64
+  %key7 = global.load @df7 : buffer
+  %match7 = func.call @same(%key, %key7) : (buffer, buffer) -> (i1)
+  %count7 = scalar.constant 294912 : i64
+  %blocks7 = scf.select %match7, %count7, %blocks6 : i64
+  %key8 = global.load @df8 : buffer
+  %match8 = func.call @same(%key, %key8) : (buffer, buffer) -> (i1)
+  %count8 = scalar.constant 497664 : i64
+  %blocks8 = scf.select %match8, %count8, %blocks7 : i64
+  %key9 = global.load @df9 : buffer
+  %match9 = func.call @same(%key, %key9) : (buffer, buffer) -> (i1)
+  %count9 = scalar.constant 497664 : i64
+  %blocks9 = scf.select %match9, %count9, %blocks8 : i64
+  %key10 = global.load @df10 : buffer
+  %match10 = func.call @same(%key, %key10) : (buffer, buffer) -> (i1)
+  %count10 = scalar.constant 497664 : i64
+  %blocks10 = scf.select %match10, %count10, %blocks9 : i64
+  %key11 = global.load @df11 : buffer
+  %match11 = func.call @same(%key, %key11) : (buffer, buffer) -> (i1)
+  %count11 = scalar.constant 41472 : i64
+  %blocks11 = scf.select %match11, %count11, %blocks10 : i64
+  %key12 = global.load @df12 : buffer
+  %match12 = func.call @same(%key, %key12) : (buffer, buffer) -> (i1)
+  %count12 = scalar.constant 41472 : i64
+  %blocks12 = scf.select %match12, %count12, %blocks11 : i64
+  %key13 = global.load @df13 : buffer
+  %match13 = func.call @same(%key, %key13) : (buffer, buffer) -> (i1)
+  %count13 = scalar.constant 294912 : i64
+  %blocks13 = scf.select %match13, %count13, %blocks12 : i64
+  %key14 = global.load @df14 : buffer
+  %match14 = func.call @same(%key, %key14) : (buffer, buffer) -> (i1)
+  %count14 = scalar.constant 73728 : i64
+  %blocks14 = scf.select %match14, %count14, %blocks13 : i64
+  %key15 = global.load @df15 : buffer
+  %match15 = func.call @same(%key, %key15) : (buffer, buffer) -> (i1)
+  %count15 = scalar.constant 73728 : i64
+  %blocks15 = scf.select %match15, %count15, %blocks14 : i64
+  %key16 = global.load @df16 : buffer
+  %match16 = func.call @same(%key, %key16) : (buffer, buffer) -> (i1)
+  %count16 = scalar.constant 294912 : i64
+  %blocks16 = scf.select %match16, %count16, %blocks15 : i64
+  %key17 = global.load @df17 : buffer
+  %match17 = func.call @same(%key, %key17) : (buffer, buffer) -> (i1)
+  %count17 = scalar.constant 497664 : i64
+  %blocks17 = scf.select %match17, %count17, %blocks16 : i64
+  %key18 = global.load @df18 : buffer
+  %match18 = func.call @same(%key, %key18) : (buffer, buffer) -> (i1)
+  %count18 = scalar.constant 497664 : i64
+  %blocks18 = scf.select %match18, %count18, %blocks17 : i64
+  %key19 = global.load @df19 : buffer
+  %match19 = func.call @same(%key, %key19) : (buffer, buffer) -> (i1)
+  %count19 = scalar.constant 497664 : i64
+  %blocks19 = scf.select %match19, %count19, %blocks18 : i64
+  %key20 = global.load @df20 : buffer
+  %match20 = func.call @same(%key, %key20) : (buffer, buffer) -> (i1)
+  %count20 = scalar.constant 41472 : i64
+  %blocks20 = scf.select %match20, %count20, %blocks19 : i64
+  %key21 = global.load @df21 : buffer
+  %match21 = func.call @same(%key, %key21) : (buffer, buffer) -> (i1)
+  %count21 = scalar.constant 41472 : i64
+  %blocks21 = scf.select %match21, %count21, %blocks20 : i64
+  %key22 = global.load @df22 : buffer
+  %match22 = func.call @same(%key, %key22) : (buffer, buffer) -> (i1)
+  %count22 = scalar.constant 294912 : i64
+  %blocks22 = scf.select %match22, %count22, %blocks21 : i64
+  %key23 = global.load @df23 : buffer
+  %match23 = func.call @same(%key, %key23) : (buffer, buffer) -> (i1)
+  %count23 = scalar.constant 73728 : i64
+  %blocks23 = scf.select %match23, %count23, %blocks22 : i64
+  %key24 = global.load @df24 : buffer
+  %match24 = func.call @same(%key, %key24) : (buffer, buffer) -> (i1)
+  %count24 = scalar.constant 73728 : i64
+  %blocks24 = scf.select %match24, %count24, %blocks23 : i64
+  %key25 = global.load @df25 : buffer
+  %match25 = func.call @same(%key, %key25) : (buffer, buffer) -> (i1)
+  %count25 = scalar.constant 294912 : i64
+  %blocks25 = scf.select %match25, %count25, %blocks24 : i64
+  %key26 = global.load @df26 : buffer
+  %match26 = func.call @same(%key, %key26) : (buffer, buffer) -> (i1)
+  %count26 = scalar.constant 497664 : i64
+  %blocks26 = scf.select %match26, %count26, %blocks25 : i64
+  %key27 = global.load @df27 : buffer
+  %match27 = func.call @same(%key, %key27) : (buffer, buffer) -> (i1)
+  %count27 = scalar.constant 497664 : i64
+  %blocks27 = scf.select %match27, %count27, %blocks26 : i64
+  %key28 = global.load @df28 : buffer
+  %match28 = func.call @same(%key, %key28) : (buffer, buffer) -> (i1)
+  %count28 = scalar.constant 497664 : i64
+  %blocks28 = scf.select %match28, %count28, %blocks27 : i64
+  %key29 = global.load @df29 : buffer
+  %match29 = func.call @same(%key, %key29) : (buffer, buffer) -> (i1)
+  %count29 = scalar.constant 41472 : i64
+  %blocks29 = scf.select %match29, %count29, %blocks28 : i64
+  %key30 = global.load @df30 : buffer
+  %match30 = func.call @same(%key, %key30) : (buffer, buffer) -> (i1)
+  %count30 = scalar.constant 41472 : i64
+  %blocks30 = scf.select %match30, %count30, %blocks29 : i64
+  %key31 = global.load @df31 : buffer
+  %match31 = func.call @same(%key, %key31) : (buffer, buffer) -> (i1)
+  %count31 = scalar.constant 294912 : i64
+  %blocks31 = scf.select %match31, %count31, %blocks30 : i64
+  %key32 = global.load @df32 : buffer
+  %match32 = func.call @same(%key, %key32) : (buffer, buffer) -> (i1)
+  %count32 = scalar.constant 73728 : i64
+  %blocks32 = scf.select %match32, %count32, %blocks31 : i64
+  %key33 = global.load @df33 : buffer
+  %match33 = func.call @same(%key, %key33) : (buffer, buffer) -> (i1)
+  %count33 = scalar.constant 73728 : i64
+  %blocks33 = scf.select %match33, %count33, %blocks32 : i64
+  %key34 = global.load @df34 : buffer
+  %match34 = func.call @same(%key, %key34) : (buffer, buffer) -> (i1)
+  %count34 = scalar.constant 294912 : i64
+  %blocks34 = scf.select %match34, %count34, %blocks33 : i64
+  %key35 = global.load @df35 : buffer
+  %match35 = func.call @same(%key, %key35) : (buffer, buffer) -> (i1)
+  %count35 = scalar.constant 497664 : i64
+  %blocks35 = scf.select %match35, %count35, %blocks34 : i64
+  %key36 = global.load @df36 : buffer
+  %match36 = func.call @same(%key, %key36) : (buffer, buffer) -> (i1)
+  %count36 = scalar.constant 497664 : i64
+  %blocks36 = scf.select %match36, %count36, %blocks35 : i64
+  %key37 = global.load @df37 : buffer
+  %match37 = func.call @same(%key, %key37) : (buffer, buffer) -> (i1)
+  %count37 = scalar.constant 497664 : i64
+  %blocks37 = scf.select %match37, %count37, %blocks36 : i64
+  %key38 = global.load @df38 : buffer
+  %match38 = func.call @same(%key, %key38) : (buffer, buffer) -> (i1)
+  %count38 = scalar.constant 41472 : i64
+  %blocks38 = scf.select %match38, %count38, %blocks37 : i64
+  %key39 = global.load @df39 : buffer
+  %match39 = func.call @same(%key, %key39) : (buffer, buffer) -> (i1)
+  %count39 = scalar.constant 41472 : i64
+  %blocks39 = scf.select %match39, %count39, %blocks38 : i64
+  %key40 = global.load @df40 : buffer
+  %match40 = func.call @same(%key, %key40) : (buffer, buffer) -> (i1)
+  %count40 = scalar.constant 294912 : i64
+  %blocks40 = scf.select %match40, %count40, %blocks39 : i64
+  %key41 = global.load @df41 : buffer
+  %match41 = func.call @same(%key, %key41) : (buffer, buffer) -> (i1)
+  %count41 = scalar.constant 73728 : i64
+  %blocks41 = scf.select %match41, %count41, %blocks40 : i64
+  %key42 = global.load @df42 : buffer
+  %match42 = func.call @same(%key, %key42) : (buffer, buffer) -> (i1)
+  %count42 = scalar.constant 73728 : i64
+  %blocks42 = scf.select %match42, %count42, %blocks41 : i64
+  %key43 = global.load @df43 : buffer
+  %match43 = func.call @same(%key, %key43) : (buffer, buffer) -> (i1)
+  %count43 = scalar.constant 294912 : i64
+  %blocks43 = scf.select %match43, %count43, %blocks42 : i64
+  %key44 = global.load @df44 : buffer
+  %match44 = func.call @same(%key, %key44) : (buffer, buffer) -> (i1)
+  %count44 = scalar.constant 497664 : i64
+  %blocks44 = scf.select %match44, %count44, %blocks43 : i64
+  %key45 = global.load @df45 : buffer
+  %match45 = func.call @same(%key, %key45) : (buffer, buffer) -> (i1)
+  %count45 = scalar.constant 497664 : i64
+  %blocks45 = scf.select %match45, %count45, %blocks44 : i64
+  %key46 = global.load @df46 : buffer
+  %match46 = func.call @same(%key, %key46) : (buffer, buffer) -> (i1)
+  %count46 = scalar.constant 497664 : i64
+  %blocks46 = scf.select %match46, %count46, %blocks45 : i64
+  %found = scalar.cmpi ne, %blocks46, %zero : i64
+  %bytes = scf.if %found -> (i64) {
+    %source = scalar.constant 0 : i32
+    %align = scalar.constant 256 : i64
+    %length = scalar.muli %inb, %blocks46 : i64
+    %key_bytes = buffer.length %key
+    %key_length = index.cast %key_bytes : offset to i64
+    %first = func.call @input(%source, %key, %zero, %key_length, %zero, %length, %align) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+      %root0 = global.load @root0 : buffer
+      %stage0 = func.call @stage(%root0, %zero) : (buffer, i64) -> (i32)
+      %bk0 = global.load @blocks_key : buffer
+      %ik0 = global.load @input_key : buffer
+      func.call @config_i64(%stage0, %bk0, %blocks46) : (i32, buffer, i64)
+      func.call @config_i64(%stage0, %ik0, %first) : (i32, buffer, i64)
+    %prepared = scalar.muli %blocks46, %outb : i64
+    scf.yield %prepared : i64
+  } else {
+    scf.yield %zero : i64
+  }
+  func.return %bytes : i64
+}

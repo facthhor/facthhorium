@@ -1,0 +1,55 @@
+kernel.def export("g_df2_pack") @g_df2_pack(%blocks: index) {
+  %one = index.constant 1 : index
+  %lanes = index.constant 64 : index
+  %padding = index.constant 63 : index
+  %padded = index.add %blocks, %padding : index
+  %groups = index.div %padded, %lanes : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%ba: index, %src64: i64, %dst: buffer, %src: buffer) {
+  %blocks = index.assume %ba [range(%ba, 1, 1073741824)] : index
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %lanes = index.constant 64 : index
+  %i = index.madd %group, %lanes, %lane : index
+  %ok = index.cmp ult, %i, %blocks : index
+  scf.if %ok {
+    %start = scalar.assume %src64 [range(%src64, 0, 9223372036854775807)] : i64
+    %src_base = index.cast %start : i64 to offset
+    %ib = index.constant 64 : offset
+    %ob = index.constant 34 : offset
+    %two = index.constant 2 : offset
+    %in_rel = index.scale %i, %ib : index, offset -> offset
+    %in_off = index.add %src_base, %in_rel : offset
+    %out_off = index.scale %i, %ob : index, offset -> offset
+    %qoff = index.add %out_off, %two : offset
+    %bv = buffer.view %src[%in_off] : buffer -> view<32xbf16>
+    %dv = buffer.view %dst[%out_off] : buffer -> view<1xf16>
+    %qv = buffer.view %dst[%qoff] : buffer -> view<32xi8>
+    %b = vector.load %bv[0] : view<32xbf16> -> vector<32xbf16>
+    %x = vector.extf %b : vector<32xbf16> to vector<32xf32>
+    %abs = vector.absf %x : vector<32xf32>
+    %zero = scalar.constant 0.0 : f32
+    %one = scalar.constant 1.0 : f32
+    %maxq = scalar.constant 127.0 : f32
+    %amax = vector.reduce<maxnumf> %abs, %zero : vector<32xf32>, f32
+    %d = scalar.divf %amax, %maxq : f32
+    %nz = scalar.cmpf one, %d, %zero : f32
+    %safe = scf.select %nz, %d, %one : f32
+    %s = vector.splat %safe : vector<32xf32>
+    %y = vector.divf %x, %s : vector<32xf32>
+    %round = vector.roundf %y : vector<32xf32>
+    %q = vector.fptosi %round : vector<32xf32> to vector<32xi8>
+    %dh = scalar.fptrunc %d : f32 to f16
+    view.store %dh, %dv[0] : f16, view<1xf16>
+    vector.store %q, %qv[0] : vector<32xi8>, view<32xi8>
+  }
+  kernel.return
+}
+
+command.def public target(@device) @llm_prep_df2_pack() launch(%output: buffer, %input: buffer) {
+  %b64 = config.get @llm.prep_blocks : i64
+  %blocks = index.cast %b64 : i64 to index
+  %offset = config.get @llm.prep_input : i64
+  kernel.launch @g_df2_pack[%blocks](%blocks, %offset, %output, %input) : [index](index, i64, buffer, buffer)
+  command.return
+}

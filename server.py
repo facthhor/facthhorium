@@ -4,8 +4,10 @@ import contextlib
 import ctypes
 from datetime import datetime
 import errno
+import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -20,14 +22,29 @@ ROOT = Path(__file__).resolve().parent
 MODEL_CARD = ROOT / "facthhorium.json"
 
 # Settings, read from the environment (see README, "Settings"):
-#   FACTHHORIUM_PRESET       target weights and KV cache: km-q8 (default), xl-q8, km-f16 or xl-f16.
-#                            km and xl are accepted for km-q8 and xl-q8.
+#   FACTHHORIUM_PRESET       target weights, KV cache and drafter: km-q8 (default) or xs-q8 with the DFlash2
+#                            drafter; km-q8-dspark, xs-q8-dspark, xl-q8, km-f16, xl-f16 or xs-f16 with DSpark.
+#                            km, xl and xs are accepted for km-q8, xl-q8 and xs-q8.
 #   FACTHHORIUM_CONTEXT      context cap in tokens; default: the preset's, the largest tested on 32 GB.
 #   FACTHHORIUM_VISION       on (default) or off; off serves text only and never loads the image projector.
-#   FACTHHORIUM_DRAFT_DEPTH  DSpark draft depth, 0 to 3 (default 3); 0 turns the drafter off.
+#   FACTHHORIUM_DRAFT_DEPTH  DSpark presets: draft depth 0 to 3 (default 3), 0 turns the drafter off.
+#                            DFlash2 presets: 7 only (its compiled verify stages are the tested path).
 #   FACTHHORIUM_MAX_TOKENS   default output limit per request (default 4096).
-PRESET_ALIASES = {"km": "km-q8", "xl": "xl-q8"}
+#   FACTHHORIUM_LORA         a llama.cpp LoRA adapter GGUF (path, relative to this directory or absolute);
+#                            merged once into a copy of the preset's target weights (tools/lora_merge.py);
+#                            works with every preset (XS: its Q6_K/Q5_K attention tensors become Q8_0).
+#   FACTHHORIUM_LORA_SCALE   adapter scale, as llama.cpp --lora-scaled (default 1).
+PRESET_ALIASES = {"km": "km-q8", "xl": "xl-q8", "xs": "xs-q8"}
 MAX_CONTEXT = 1048576  # the model's own context window
+
+
+def drafter_kind(card, preset):
+    """"dflash2" when the preset's drafter is the DFlash2 draft model, else "dspark"."""
+    with contextlib.suppress(KeyError, TypeError, IndexError):
+        variant = card["variants"][card["presets"][preset]["variant"]]
+        if "DFlash2" in variant["services"]["chat"]["parameters"]["draft"]["files"][0]["path"]:
+            return "dflash2"
+    return "dspark"
 
 
 def read_settings(card, environ):
@@ -52,8 +69,12 @@ def read_settings(card, environ):
         raise SystemExit(f"FACTHHORIUM_VISION={environ['FACTHHORIUM_VISION']!r} must be on or off")
     max_tokens = integer("FACTHHORIUM_MAX_TOKENS", execution["max_tokens"], 1, MAX_CONTEXT - 1)
     context = integer("FACTHHORIUM_CONTEXT", execution["context_capacity"], max_tokens + 1, MAX_CONTEXT)
-    # Depths 0-3 verify spans of up to 4 tokens with the kernels this release tested; 4-7 take another path.
-    depth = integer("FACTHHORIUM_DRAFT_DEPTH", execution.get("draft_depth", 0), 0, 3)
+    if drafter_kind(card, preset) == "dflash2":
+        # DFlash2 proposes 7 tokens per step through compiled 8- and 4-row verify stages; other depths are untested.
+        depth = integer("FACTHHORIUM_DRAFT_DEPTH", execution.get("draft_depth", 7), 7, 7)
+    else:
+        # Depths 0-3 verify spans of up to 4 tokens with the kernels this release tested; 4-7 take another path.
+        depth = integer("FACTHHORIUM_DRAFT_DEPTH", execution.get("draft_depth", 0), 0, 3)
     return {
         "preset": preset,
         "service": presets[preset]["service"] if vision == "on" else "text",
@@ -65,11 +86,96 @@ def read_settings(card, environ):
     }
 
 
+# BF16 originals of the attention projections (tools/fetch_tensors.py). The target GGUFs store those
+# tensors as Q8_0; an adapter is merged into the BF16 values, or re-quantizing would round it away.
+LORA_SOURCE = ROOT / "parameter" / "Inkling-2-Mini-attn-BF16.gguf"
+LORA_MERGE_VERSION = 1
+
+
+def lora_plan(card, settings, environ):
+    """Where the merged weights and the derived card for FACTHHORIUM_LORA live; None without an adapter."""
+    raw = environ.get("FACTHHORIUM_LORA", "").strip()
+    if not raw:
+        return None
+    adapter = Path(raw).expanduser()
+    adapter = adapter if adapter.is_absolute() else ROOT / adapter
+    if not adapter.is_file():
+        raise SystemExit(f"FACTHHORIUM_LORA={raw!r}: no such file")
+    scale_raw = environ.get("FACTHHORIUM_LORA_SCALE", "").strip() or "1"
+    try:
+        scale = float(scale_raw)
+    except ValueError:
+        scale = math.nan
+    if not (math.isfinite(scale) and 0 < scale <= 4):
+        raise SystemExit(f"FACTHHORIUM_LORA_SCALE={scale_raw!r} must be a number above 0 and at most 4")
+    variant = card["presets"][settings["preset"]]["variant"]
+    base_rel = card["variants"][variant]["services"]["chat"]["parameters"]["model"]["files"][0]["path"]
+    base = ROOT / base_rel
+    if not base.is_file():
+        raise SystemExit(f"FACTHHORIUM_LORA needs the target weights {base_rel}")
+    # UD-IQ4_XS keeps some attention tensors as Q6_K/Q5_K and converts them to Q8_0 when it loads; with an
+    # adapter they are written as Q8_0 in the merged file and read with the K_M weight policy (*-lora.loom).
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import lora_merge
+    except ImportError as exc:
+        raise SystemExit(f"FACTHHORIUM_LORA needs numpy to merge the adapter: {exc}")
+    import xsquant
+    types = lora_merge.Gguf(base).tensors
+    retype = {name: fmt for name, fmt in xsquant.XS_PREP.items()
+              if name in types and types[name][1] in (lora_merge.Q5_K, lora_merge.Q6_K)}
+    digest = hashlib.sha256()
+    digest.update(hashlib.sha256(adapter.read_bytes()).digest())
+    stat = base.stat()
+    digest.update(f"{base.name}|{stat.st_size}|{stat.st_mtime_ns}|{scale!r}|{LORA_MERGE_VERSION}".encode())
+    if retype:
+        digest.update(b"|retyped-q8_0")
+    key = digest.hexdigest()[:10]
+    tag = "" if scale == 1 else f"@{scale:g}"
+    merged_rel = f"parameter/{Path(base_rel).stem}+{adapter.stem}{tag}-{key}.gguf"
+    return {"adapter": adapter, "scale": scale, "variant": variant, "base": base, "merged_rel": merged_rel, "retype": retype,
+            "merged": ROOT / merged_rel, "card": ROOT / f"facthhorium-lora-{key}.json"}
+
+
+def prepare_lora(card, plan):
+    """Merge the adapter once (seconds) and write the derived card that points the target at the result."""
+    if not plan["merged"].is_file():
+        if not LORA_SOURCE.is_file():
+            raise SystemExit(f"FACTHHORIUM_LORA needs {LORA_SOURCE.relative_to(ROOT)} once (about 0.9 GB): "
+                             f"run python3 tools/fetch_tensors.py")
+        sys.path.insert(0, str(ROOT / "tools"))
+        try:
+            import lora_merge
+        except ImportError as exc:
+            raise SystemExit(f"FACTHHORIUM_LORA needs numpy to merge the adapter: {exc}")
+        lora_merge.merge(plan["base"], plan["adapter"], plan["merged"], LORA_SOURCE, plan["scale"],
+                         log=lambda line: print(f"facthhorium: {line}", file=sys.stderr, flush=True),
+                         retype=plan["retype"])
+    derived = json.loads(json.dumps(card))
+    for service in derived["variants"][plan["variant"]]["services"].values():
+        service["parameters"]["model"]["files"] = [{"path": plan["merged_rel"], "format": "gguf"}]
+        if plan["retype"]:
+            for name in service["programs"]:
+                prep = derived["programs"][name]["inputs"][0]
+                if "weights-xs.loom" in prep["data"]:
+                    twin = prep["path"][:-len(".loom")] + "-lora.loom"
+                    if not (ROOT / twin).is_file():
+                        raise SystemExit(f"FACTHHORIUM_LORA with {plan['base'].name} needs {twin}")
+                    prep["path"] = twin
+                    prep["data"] = ["weights.loom" if d == "weights-xs.loom" else d for d in prep["data"]]
+    text = json.dumps(derived, indent=2) + "\n"
+    if not plan["card"].is_file() or plan["card"].read_text(encoding="utf-8") != text:
+        partial = plan["card"].with_name(plan["card"].name + ".partial")
+        partial.write_text(text, encoding="utf-8")
+        partial.replace(plan["card"])
+
+
 def deployment(settings):
     """The Loom deployment document: the card's preset plus the settings that override it."""
+    card = LORA["card"] if LORA else MODEL_CARD
     return {
         "name": MODEL_ID,
-        "model": {"path": str(MODEL_CARD), "preset": settings["preset"], "service": settings["service"]},
+        "model": {"path": str(card), "preset": settings["preset"], "service": settings["service"]},
         "definition": {
             "kind": "text",
             "context_capacity": settings["context"],
@@ -86,10 +192,15 @@ def card_run_tags(card, settings):
         chosen = card["presets"][settings["preset"]]
         parameters = card["variants"][chosen["variant"]]["services"]["chat"]["parameters"]
         weights = Path(parameters["model"]["files"][0]["path"]).name
-    drafter = f"dspark-d{settings['draft_depth']}" if settings["draft_depth"] > 0 else "none"
-    kv = "Q8" if settings["preset"].endswith("-q8") else "FP16"
+    if LORA:
+        weights = LORA["merged"].name
+    drafter = (f"{drafter_kind(card, settings['preset'])}-d{settings['draft_depth']}"
+               if settings["draft_depth"] > 0 else "none")
+    kv = "Q8" if "-q8" in settings["preset"] else "FP16"
     note = (f"preset {settings['preset']}, {kv} global KV, vision {settings['vision']}, "
             f"max_tokens {settings['max_tokens']}")
+    if LORA:
+        note += f", lora {LORA['adapter'].stem} x{LORA['scale']:g}"
     return weights, drafter, note
 
 
@@ -97,6 +208,7 @@ CARD = json.loads(MODEL_CARD.read_text(encoding="utf-8"))
 # The served model name: the card's id unless the launcher sets another (llama-swap routes on it).
 MODEL_ID = os.environ.get("RATI0_LOOM_MODEL_ID") or CARD["model"]["id"]
 SETTINGS = read_settings(CARD, os.environ)
+LORA = lora_plan(CARD, SETTINGS, os.environ)
 # The weights' real path, so llama_log.rs names the model the way it names a
 # llama.cpp run: its `-m` stem, read from the card (Inkling-2-Mini-UD-Q4_K_M).
 WEIGHTS, DRAFTER, SETTINGS_NOTE = card_run_tags(CARD, SETTINGS)
@@ -341,6 +453,15 @@ class SSEFrames:
 CONTEXT_REFUSAL = re.compile(rb"available context size of (\d+) tokens: (\d+) input tokens and max_tokens=(\d+)")
 MIN_FITTED_REPLY = 8192
 
+# Under the shared memory budget (--memory_bytes), a long conversation can also be refused with HTTP 503
+# RESOURCE_EXHAUSTED "retained state leaves insufficient completion capacity": the prompt fits, but its pages
+# plus the reserved max_tokens and the retained prefix state do not. Pi's max_tokens is the whole context
+# left (about 77,000 tokens, 1.3 GB of Q8 KV, at 181,000 input tokens), so the relay retries with
+# max_tokens capped at 32,768 and then 8,192. If that still does not fit, the client gets the context
+# refusal llama.cpp sends (status 400, "exceeds the available context size"), which Pi answers by compacting.
+CAPACITY_REFUSAL = re.compile(rb"insufficient completion capacity")
+CAPACITY_CAPS = (32768, 8192)
+
 
 class BufferedReader:
     """Replays the part of a response body the relay already read, then reads on from upstream."""
@@ -390,6 +511,43 @@ def fitted_request(header, body, error):
     header = b"\r\n".join(lines + [b"Content-Length: " + str(len(body)).encode()]) + b"\r\n\r\n"
     log_relay(f"max_tokens {asked} -> {room}: {inputs} input tokens in a {context}-token context")
     return header, body
+
+
+def capped_request(header, body, cap):
+    """The request with max_tokens (and max_completion_tokens) lowered to `cap`, or None if it asks for no more."""
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    asked = [payload.get(key) for key in ("max_tokens", "max_completion_tokens")]
+    asked = [value for value in asked if isinstance(value, int) and not isinstance(value, bool)]
+    if not asked or max(asked) <= cap:
+        return None
+    for key in ("max_tokens", "max_completion_tokens"):
+        if key in payload:
+            payload[key] = min(payload[key], cap) if isinstance(payload[key], int) else cap
+    body = json.dumps(payload, ensure_ascii=False).encode()
+    lines = [line for line in header.split(b"\r\n") if line and not line.lower().startswith(b"content-length:")]
+    header = b"\r\n".join(lines + [b"Content-Length: " + str(len(body)).encode()]) + b"\r\n\r\n"
+    log_relay(f"max_tokens {max(asked)} -> {cap}: memory budget refusal")
+    return header, body
+
+
+def overflow_response():
+    """A context refusal in llama.cpp's words, which clients such as Pi answer by compacting the history."""
+    body = json.dumps({"error": {
+        "code": 400, "type": "exceed_context_size_error",
+        "message": "the request exceeds the available context size: the conversation and its reply do not fit "
+                   "the engine's memory budget (Loom: retained state leaves insufficient completion capacity)"}}).encode()
+    return (b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "
+            + str(len(body)).encode() + b"\r\n\r\n"), body
+
+
+class ClosedReader:
+    async def read(self, size):
+        return b""
 
 
 async def relay(path, client_reader, client_writer):
@@ -464,6 +622,35 @@ async def relay(path, client_reader, client_writer):
                 upstream.writelines(fitted)
                 await upstream.drain()
                 response = await reader.readuntil(b"\r\n\r\n")
+        if is_chat and response.split(b" ", 2)[1:2] == [b"503"]:
+            side = "upstream read"
+            error = await read_error_body(reader, response)
+            caps = list(CAPACITY_CAPS)
+            while CAPACITY_REFUSAL.search(error):
+                capped = None
+                while caps and capped is None:
+                    capped = capped_request(header, body, caps.pop(0))
+                if capped is None:
+                    log_relay("memory budget refusal after max_tokens retries: sent as a context refusal")
+                    await close_writer(upstream)
+                    upstream = None
+                    response, error = overflow_response()
+                    reader = ClosedReader()
+                    break
+                header, body = capped
+                await close_writer(upstream)
+                upstream = None
+                side = "upstream request"
+                reader, upstream = await asyncio.open_unix_connection(path)
+                upstream.writelines(capped)
+                await upstream.drain()
+                response = await reader.readuntil(b"\r\n\r\n")
+                if response.split(b" ", 2)[1:2] != [b"503"]:
+                    error = b""
+                    break
+                side = "upstream read"
+                error = await read_error_body(reader, response)
+            reader = BufferedReader(error, reader)
         side = "downstream write"
         wrote_response = True
         client_writer.write(response)
@@ -639,6 +826,8 @@ if __name__ == "__main__":
     else:
         print(f"facthhorium: {SETTINGS_NOTE}, context {SETTINGS['context']}, draft depth {SETTINGS['draft_depth']}",
               file=sys.stderr, flush=True)
+        if LORA:
+            prepare_lora(CARD, LORA)
         if SETTINGS["context"] > SETTINGS["tested_context"]:
             print(f"facthhorium: context {SETTINGS['context']} is above {SETTINGS['tested_context']}, the largest "
                   f"tested for {SETTINGS['preset']} on a 32 GB machine; long requests can run out of GPU memory",

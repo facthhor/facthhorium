@@ -1,0 +1,43 @@
+kernel.def export("g_df2_conv") @g_df2_conv(%tokens: index) {
+  %one = index.constant 1 : index
+  %lanes = index.constant 144 : index
+  kernel.launch.config workgroups(%tokens, %one, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%ta: index, %side_arg: index, %x: buffer, %delta: buffer, %base: buffer, %out: buffer) {
+  %t = index.assume %ta [range(%ta, 1, 8192)] : index
+  %side = index.assume %side_arg [range(%side_arg, 0, 1)] : index
+  %r = kernel.workgroup.id<x> : index
+  %row = index.assume %r [lt(%r, %t)] : index
+  %l = kernel.workitem.id<x> : index
+  %g = index.assume %l [range(%l, 0, 143)] : index
+  %z = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %xv = buffer.view %x[%z] : buffer -> view<[%t]x144x16xf32>
+  %dv = buffer.view %delta[%z] : buffer -> view<[%t]x2x2x144xf32>
+  %bv = buffer.view %base[%z] : buffer -> view<2x2x144x16xf32>
+  %ov = buffer.view %out[%z] : buffer -> view<[%t]x144x16xf32>
+  %x0 = vector.load %xv[%row, %g, %c0] : view<[%t]x144x16xf32> -> vector<16xf32>
+  %b0 = vector.load %bv[%side, %c0, %g, %c0] : view<2x2x144x16xf32> -> vector<16xf32>
+  %d0 = view.load %dv[%row, %side, %c0, %g] : view<[%t]x2x2x144xf32> -> f32
+  %v0 = vector.splat %d0 : vector<16xf32>
+  %w0 = vector.addf %b0, %v0 : vector<16xf32>
+  %acc = vector.mulf %x0, %w0 : vector<16xf32>
+  %rel = index.rem %row, %c8 : index
+  %has_prev = index.cmp ne, %rel, %c0 : index
+  %result = scf.if %has_prev -> (vector<16xf32>) {
+    %p = index.sub %row, %c1 : index
+    %prev = index.assume %p [range(%p, 0, 8190), lt(%p, %t)] : index
+    %xp = vector.load %xv[%prev, %g, %c0] : view<[%t]x144x16xf32> -> vector<16xf32>
+    %b1 = vector.load %bv[%side, %c1, %g, %c0] : view<2x2x144x16xf32> -> vector<16xf32>
+    %d1 = view.load %dv[%row, %side, %c1, %g] : view<[%t]x2x2x144xf32> -> f32
+    %v1 = vector.splat %d1 : vector<16xf32>
+    %w1 = vector.addf %b1, %v1 : vector<16xf32>
+    %sum = vector.fmaf %xp, %w1, %acc : vector<16xf32>
+    scf.yield %sum : vector<16xf32>
+  } else {
+    scf.yield %acc : vector<16xf32>
+  }
+  vector.store %result, %ov[%row, %g, %c0] : vector<16xf32>, view<[%t]x144x16xf32>
+  kernel.return
+}

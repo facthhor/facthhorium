@@ -3,3 +3,6 @@
 /parameter/*.gguf
 __pycache__/
 /runtime
+/parameter/*.json
+/parameter/*.partial
+/facthhorium-lora-*.json

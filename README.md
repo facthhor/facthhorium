@@ -2,22 +2,27 @@
 
 Facthhorium runs Inkling 2 Mini on AMD GPUs with Loom. It was tested on the Radeon 8060S (gfx1151).
 
-This is v0.4.0. You choose the target weights (UD-Q4_K_M or UD-Q4_K_XL), how the eight global attention layers store their KV cache (Q8 or FP16), the context, vision on or off, the draft depth and the default output limit, all from the server's environment (see [Settings](#settings)). The default runs UD-Q4_K_M with a Q8 cache and a 262,144-token context. Everything else is as in v0.3.0: loom-fun's DSpark drafter at depth 3, the sampler, vision, the relay and the Pi extension.
+This is v0.5.0-preview, a pre-release. Its default presets, `km-q8` (UD-Q4_K_M) and `xs-q8` (UD-IQ4_XS), decode with the [DFlash2](#dflash2) drafter instead of DSpark: faster than DSpark on average at every context length tested, from short prompts (+28%) to 260,761 tokens (+49% to +69%). LoRA adapters now work with every preset, including UD-IQ4_XS. The v0.4 DSpark presets remain (`km-q8-dspark`, `xs-q8-dspark`, `xl-q8` and the FP16 presets). You choose the preset, the context, vision on or off, the draft depth (DSpark presets), the default output limit and an optional LoRA adapter from the server's environment (see [Settings](#settings)). The default runs UD-Q4_K_M with a Q8 cache, DFlash2 and a 262,144-token context. What is still missing before a final release is listed under [Remaining](#remaining).
+
+v0.5 also adds the UD-IQ4_XS weights (1.17 GiB less GPU memory than UD-Q4_K_M) and a relay fix: when Loom refuses a request because the context it would keep leaves too little room for `max_tokens` ("insufficient completion capacity", seen at ~181K tokens in a long agent session), the relay retries with a smaller `max_tokens` and otherwise reports a context overflow, so the client compacts instead of failing.
+
+v0.4.1 adds llama.cpp LoRA adapters for the attention projections, such as [harness-hub's pi adapter](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted-GGUF) (see [LoRA adapters](#lora-adapters)), and tool calls whose JSON is malformed no longer fail the turn. Requests that name no reasoning effort now get 0.9 (`high`), the default of Thinking Machines' chat template, instead of 0.99 (`max`), Facthhorium's default since v0.2.1; `xhigh` and `max` still mean 0.99. Everything else is v0.4.0.
 
 - At temperature 1, top-k 0 and top-p 1, the sampler draws from all 200,058 tokens. It sums probability mass across 32 GPU workgroups.
 - Single-token decode spreads the output-head work across 96 GPU lanes and the attention maximum reduction across 32 lanes.
-- The tool parser skips the argument body until a call is complete. Stray bytes after a complete call's JSON no longer fail the turn. The HTTP relay sends a keepalive every 15 seconds of silence and reports interrupted streams without replaying partial tool calls.
+- The tool parser skips the argument body until a call is complete. Stray bytes after a complete call's JSON no longer fail the turn. A call whose JSON is malformed (an unclosed `}`, an unescaped quote) no longer fails the turn either: the strict JSON parser only sees bodies a validator has accepted, and any other body becomes a call with the generated text as its arguments, which the client can repair or answer with a tool error. The HTTP relay sends a keepalive every 15 seconds of silence and reports interrupted streams without replaying partial tool calls.
 - Loom reserves a request's whole `max_tokens` before it starts. Pi sends 65,536 with every request, so long conversations were refused while far from full. When a request is refused only for that reason, the relay now retries it once with `max_tokens` cut to the context that is left, if at least 8,192 tokens remain. Otherwise the refusal ("compact history") goes through and the client compacts.
 - The vision path accepts images using the Inkling FP16 projector.
 - With a Q8 cache, the eight global attention layers store K and V as int8 values with one FP16 scale per 32 values: 17 KiB per token instead of 32 KiB. The sliding-window rings and the drafter cache stay FP16.
 - The UD-Q4_K_M presets run the four coda layers whose gate-up experts are Q5_K with Q5_K kernels: v0.2.1's decode kernel and Q5_K versions of upstream's prefill kernels. They need 1.06 GiB less memory than UD-Q4_K_XL and decode as fast.
-- The drafter proposes 3 tokens per step. The target verifies them with the same full-vocabulary sampler. At depth 3, greedy output can drift from depth 0 within a few hundred characters because verification computes in batches. Both settings repeat exactly for the same request.
+- The UD-IQ4_XS presets (`xs-q8`, `xs-q8-dspark`, `xs-f16`; see MODIFICATIONS.md) run the coda layers' IQ4_XS, Q4_K, Q5_K, Q5_0 and IQ4_NL experts and the Q6_K output head natively and convert 19 Q6_K/Q5_K attention tensors to Q8_0 when they load. With DSpark, `xs-q8-dspark` held 17.70 GiB of GPU memory after warmup against 18.87 GiB for `km-q8-dspark` (2026-12-01), passed 4/4 vision checks, the tool call, 3/3 math and 1/1 code problems and all 4 retrieval facts at 36,694 tokens, and decoded 7% slower in the same session.
+- DSpark presets: the drafter proposes 3 tokens per step. The target verifies them with the same full-vocabulary sampler. At depth 3, greedy output can drift from depth 0 within a few hundred characters because verification computes in batches. Both settings repeat exactly for the same request.
 
 ## Computer use
 
-Each chat request can contain up to 16 images across its message history. Each image can be up to 1 MiB compressed, with a maximum width or height of 4,096 pixels. The HTTP request limit is 32 MiB.
+Each chat request can contain up to 16 images across its message history. Each image can be up to 8 MiB compressed, with a maximum width or height of 4,096 pixels. The HTTP request limit is 32 MiB.
 
-For long rati0 computer-use sessions, load the included Pi extension (`pi -e ./pi/facthhorium-images.ts`). When a request would exceed 16 images, it replaces the oldest historical observation images with text markers in the outgoing request, 8 at a time, so 8 to 15 images remain. Between those batch trims the earlier request stays byte-identical, so Loom's prefix cache keeps serving it instead of reprocessing the whole conversation on every action. It preserves the saved session, user attachments and the current batch of tool results. If those images alone exceed the limit, split them across requests.
+For long rati0 computer-use sessions, load the included Pi extension (`pi -e ./pi/facthhorium-images.ts`). When a request would exceed 16 images or 24 MiB of image data (the HTTP limit is 32 MiB), it replaces the oldest historical observation images with text markers in the outgoing request, in runs of 12 MiB, counting each image as at least 1.5 MiB: for ordinary screenshots that is 8 at a time, so 9 to 16 images remain. Between those batch trims the earlier request stays byte-identical, so Loom's prefix cache keeps serving it instead of reprocessing the whole conversation on every action. It preserves the saved session, user attachments and the current batch of tool results. If those images alone exceed the limit, split them across requests.
 
 ## Setup
 
@@ -27,7 +32,7 @@ On Linux, install `libseccomp.so.2`, then install the runtime with `pipx install
 curl -fL 'https://huggingface.co/loom-fun/unsloth-Inkling-2-Mini-loom/resolve/9b1eedd839ec3d648031f81256fd5fcdd4cf6c10/tokenizer.json' -o tokenizer.json
 ```
 
-Fetch the target weights for your preset (UD-Q4_K_M for `km-q8` and `km-f16`, UD-Q4_K_XL for `xl-q8` and `xl-f16`), the projector and the drafter from [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) into `parameter/`:
+Fetch the target weights for your preset (UD-Q4_K_M for the `km-*` presets, UD-Q4_K_XL for `xl-*`, UD-IQ4_XS for `xs-*`), the projector and the DSpark drafter from [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) into `parameter/`, and for `km-q8` and `xs-q8` the DFlash2 drafter from [ufrik/Inkling-2-Mini-Dflash2-GGUF](https://huggingface.co/ufrik/Inkling-2-Mini-Dflash2-GGUF):
 
 ```sh
 mkdir -p parameter
@@ -35,8 +40,12 @@ mkdir -p parameter
 curl -fL 'https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/ea0c79b2ecd73669e774c8519b79bfabfddbc027/Inkling-2-Mini-UD-Q4_K_M.gguf' -o parameter/Inkling-2-Mini-UD-Q4_K_M.gguf
 # xl-q8 and xl-f16
 curl -fL 'https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/ea0c79b2ecd73669e774c8519b79bfabfddbc027/Inkling-2-Mini-UD-Q4_K_XL.gguf' -o parameter/Inkling-2-Mini-UD-Q4_K_XL.gguf
+# xs-q8 and xs-f16: the Old_Support copy (the tensor layout Facthhorium reads)
+curl -fL 'https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/Old_Support/Inkling-2-Mini-UD-IQ4_XS.gguf_file' -o parameter/Inkling-2-Mini-UD-IQ4_XS.gguf
 curl -fL 'https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/ea0c79b2ecd73669e774c8519b79bfabfddbc027/dspark-Inkling-2-Mini-Q8_0.gguf' -o parameter/dspark-Inkling-2-Mini-Q8_0.gguf
 curl -fL 'https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/mmproj-F16.gguf' -o parameter/mmproj-F16.gguf
+# km-q8 and xs-q8: the DFlash2 drafter (1.0 GB, SHA-256 2407193231dea04b7d874e1a2101d34ce97e07a40843e355939d123b4318c186)
+curl -fL 'https://huggingface.co/ufrik/Inkling-2-Mini-Dflash2-GGUF/resolve/ff37ba0f6cb12f53caf4fb88ad8289e9c2e1f303/Inkling-2-Mini-DFlash2-Draft-BF16.gguf' -o parameter/Inkling-2-Mini-DFlash2-Draft-BF16.gguf
 ```
 
 Start the server on a loopback port (the caller, such as llama-swap, supplies the port):
@@ -51,21 +60,29 @@ Set these in the server's environment, for example `FACTHHORIUM_PRESET=xl-f16 FA
 
 | Variable | Values | Default |
 |---|---|---|
-| `FACTHHORIUM_PRESET` | `km-q8`, `xl-q8`, `km-f16`, `xl-f16`; `km` and `xl` mean the Q8 presets | `km-q8` |
+| `FACTHHORIUM_PRESET` | `km-q8`, `xs-q8` (DFlash2); `km-q8-dspark`, `xs-q8-dspark`, `xl-q8`, `km-f16`, `xl-f16`, `xs-f16` (DSpark); `km`, `xl` and `xs` mean `km-q8`, `xl-q8` and `xs-q8` | `km-q8` |
 | `FACTHHORIUM_CONTEXT` | context cap in tokens, larger than the output limit and up to 1,048,576 | the preset's cap below |
 | `FACTHHORIUM_VISION` | `on` or `off` | `on` |
-| `FACTHHORIUM_DRAFT_DEPTH` | 0 to 3; 0 runs the target alone | 3 |
+| `FACTHHORIUM_DRAFT_DEPTH` | DSpark presets: 0 to 3, 0 runs the target alone; DFlash2 presets: 7 only | 3 (DSpark), 7 (DFlash2) |
 | `FACTHHORIUM_MAX_TOKENS` | output limit for requests that don't set `max_tokens` | 4,096 |
+| `FACTHHORIUM_LORA` | a llama.cpp LoRA adapter GGUF, relative to the server or absolute; every preset | none |
+| `FACTHHORIUM_LORA_SCALE` | adapter scale above 0 and at most 4, as llama.cpp's `--lora-scaled` | 1 |
 | `FACTHHORIUM_LOG_DIR` | where logs go | `logs/` beside the server |
 
 Each preset's default cap is the largest context tested on a 32 GB machine with a 512 MiB VRAM carve-out, with room left for the image projector:
 
 | Preset | Weights | KV cache | Context cap | Longest request tested | Peak GTT | System memory available |
 |---|---|---|---:|---:|---:|---:|
-| `km-q8` | UD-Q4_K_M | Q8 | 262,144 | 261,907 tokens | 24.4 GiB | 3.3 GiB |
+| `km-q8` (DFlash2) | UD-Q4_K_M | Q8 | 262,144 | 260,761 tokens | 24.1 GiB | 3.6 GiB |
+| `xs-q8` (DFlash2) | UD-IQ4_XS | Q8 | 262,144 | 260,761 tokens (prefill chunk 2048, see below) | 23.9 GiB | 2.2 GiB |
+| `km-q8-dspark` | UD-Q4_K_M | Q8 | 262,144 | 261,907 tokens | 24.4 GiB | 3.3 GiB |
+| `xs-q8-dspark` | UD-IQ4_XS | Q8 | 262,144 | 260,761 tokens (prefill chunk 2048) | 24.2 GiB | 1.8 GiB |
 | `xl-q8` | UD-Q4_K_XL | Q8 | 229,376 | 229,107 tokens | 25.0 GiB | 2.8 GiB |
 | `km-f16` | UD-Q4_K_M | FP16 | 163,840 | 163,607 tokens | 25.1 GiB | 2.4 GiB |
 | `xl-f16` | UD-Q4_K_XL | FP16 | 131,072 | 122,593 tokens (v0.3.0) | 24.7 GiB | — |
+| `xs-f16` | UD-IQ4_XS | FP16 | 163,840 (untested) | — | — | — |
+
+The v0.5 rows were measured with desktop applications open: system memory available is the lowest value during the request, peak GTT includes the desktop's own GPU memory, and the two 260K UD-IQ4_XS runs (2026-12-01) used a 2,048-token prefill chunk (`prefill_capacity` in the card) to stay above the test harness's 1.75 GiB safety limit; the presets ship with 4,096, which needs about 0.5 GiB more during the prefill of a very long request.
 
 GPU memory (GTT) grows by about 21 KiB per token of context with Q8 and 35 KiB with FP16, including the drafter's own cache. The image projector loads only when a request contains an image and adds about 0.6 GiB. A larger context than the preset's cap starts with a warning; on a machine with less memory, lower it. Requests whose input plus `max_tokens` exceed the cap are refused with a "compact history" error, after the relay's retry described above. The model itself accepts up to 1,048,576 tokens.
 
@@ -74,6 +91,62 @@ GPU memory (GTT) grows by about 21 KiB per token of context with Q8 and 35 KiB w
 Q8 and FP16 give the same answers on short prompts most of the time but not token for token: Q8 rounds every stored K and V value, and against FP16 it picks the same next token at 99.1% of positions (teacher-forced). Q8 needs 15 KiB less per token, which buys about 98,000 more tokens of context on 32 GB: 262,144 against 163,840 with the UD-Q4_K_M weights.
 
 Relay diagnostics and timing records go to `llama-server.log` in the log directory; Loom stderr goes to `facthhorium-loom-serve.log`. For rati0's speed card, set `FACTHHORIUM_LOG_DIR="$HOME/.local/share/ai-workspace/logs"` in the launcher environment. The run header there names the weights, the context and the settings.
+
+## LoRA adapters
+
+Facthhorium merges a llama.cpp LoRA adapter into a copy of the preset's target weights when the server starts, so the Loom programs and decode speed do not change. Inkling 2 Mini adapters change the attention projections (`attn_q`, `attn_k`, `attn_v`, `attn_output`), which UD-Q4_K_M and UD-Q4_K_XL store as Q8_0. UD-IQ4_XS stores 11 of the 96 adapted tensors as Q6_K or Q5_K, which its programs convert to Q8_0 when they load; with an adapter the merge writes them, and the 8 other converted tensors, as Q8_0 in the merged file (the adapted ones from the BF16 originals, the others exactly as the load-time conversion would), and the XS presets then read them with the UD-Q4_K_M weight policy (`program/prepare-xs-lora.loom`, `program/prepare-xs-df2-lora.loom`). That file is rewritten rather than shared with the target, so it takes another 15.8 GB. An adapter changes those weights by about 0.15%, less than one Q8_0 rounding step, so adding it to the Q8_0 values and rounding again would keep only about 4% of it. The merge therefore starts from the BF16 originals of those tensors and quantizes `W + scale * alpha / rank * B @ A` to Q8_0 once, with llama.cpp's rounding. On average it keeps all of the adapter's change; what remains is the ordinary Q8_0 rounding noise of the base weights.
+
+Once, fetch the BF16 attention weights (96 tensors, 0.9 GB, from ggml-org/Inkling-2-Mini-GGUF at a pinned revision; the UD-Q4_K_M and UD-Q4_K_XL attention tensors are byte-identical to ggml-org's Q8_0 quantization of them, and the merge checks that for every tensor):
+
+```sh
+python3 tools/fetch_tensors.py
+```
+
+Then download an adapter and name it in the environment, for example the pi adapter (27 MB):
+
+```sh
+curl -fL 'https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted-GGUF/resolve/610e917bb610be98cbfd0873ad1f28c56775cea5/Inkling-2-Mini-pi-adapted-lora-F16.gguf' -o parameter/Inkling-2-Mini-pi-adapted-lora-F16.gguf
+FACTHHORIUM_LORA=parameter/Inkling-2-Mini-pi-adapted-lora-F16.gguf ./serve-facthhorium.sh 8080
+```
+
+The first start with a given adapter, scale and target writes `parameter/<target>+<adapter>-<key>.gguf` and `facthhorium-lora-<key>.json` (a copy of the card that points the target at it) in a few seconds; later starts reuse them. The merge needs numpy. On filesystems that share extents (btrfs, XFS) the merged GGUF shares the target's unchanged blocks and takes about 0.5 GB of new space; elsewhere it is a full copy. `tools/lora_merge.py` does the same merge by hand. Adapters that change tensors stored in another format (the Q4_K experts, for example) are refused.
+
+The pi adapter was trained and evaluated at reasoning effort `high` (0.9), the default when a request names none; a client that asks for `xhigh` or `max` (0.99) runs it outside that setting. Its card reports fewer tool calls and output tokens per solved task under pi; those results come from vLLM with BF16 weights and were not re-measured here. Harness-hub's merged `Inkling-2-Mini-pi-adapted-Q8_0.gguf` went through a BF16 intermediate, which rounds away about 30% of the adapter's change in the attention weights (verified byte for byte on two tensors); this merge does not.
+
+Verification so far: the merged tensors equal Q8_0(BF16 original + adapter change) byte for byte (all 96 for UD-Q4_K_M; for UD-IQ4_XS checked with gguf-py's reader, together with the 630 untouched tensors, which are byte-identical to the target); `km-q8` and `xs-q8` with the pi adapter load, answer and call tools correctly, and `km-q8-dspark` with the pi adapter has been in daily use with Pi since 2026-11-30. The adapter's effect on task quality was not measured here.
+
+## DFlash2
+
+The `km-q8` and `xs-q8` presets use [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (incoai), a 5-layer block-diffusion drafter that reads hidden states from four target layers and proposes 7 tokens per step from a 2,048-token window (GGUF conversion by ufrik). Its program files are generated from the DSpark programs by `tools/dflash2_build.py` (`tools/dflash2.py` for the drafter, `tools/dflash2_fast.py` for the settings below); `--check` regenerates them and compares.
+
+- Confidence cut: the GPU keeps the running product of the chosen drafts' probabilities and stops the verify span where it falls below min(0.45 + 0.2 * position / 65,536, 0.8); verify rows past the cut skip the MoE experts. Without the 0.8 cap the threshold passed 1.0 at about 180,000 tokens and no draft was accepted (a 260,761-token request decoded at 12.0 tok/s against 16.4 with DSpark).
+- From position 16,384 the verify and propose stages run compiled 4-row versions.
+- Far-key attention: in the eight global layers' verify, pages more than 1,024 positions behind the span are read by one pass for all verify rows (`tools/far_attn2.py`), checked against a NumPy reference on the GPU with `tools/far_check.py`. It is 1.19 times faster than the first version at 32K and saves 2-6% per verify step from 16K up.
+- Acceptance is exact: a draft is kept only when the target samples the same token, as with DSpark.
+
+Same-session decode speed (2026-12-01, AC power, greedy, 256 tokens, DSpark adaptive vs DFlash2 without far-key attention; geometric means):
+
+| Context | Prompts | DSpark | DFlash2 | Change |
+|---|---|---:|---:|---:|
+| short | 13 chat, math and code prompts | 60.6 | 77.4 | +28% |
+| 8K | needle, explain, edit | 68.6 | 70.2 | +2% |
+| 16K | needle, explain, edit | 56.4 | 57.7 | +2% |
+| 32K | needle, explain, edit | 53.7 | 56.2 | +5% |
+| 110K | needle, explain, edit | 35.8 | 36.2 | +1% |
+| 260,761 tokens, UD-IQ4_XS, released settings | needle, explain, edit | 14.5 | 23.1 | +49% to +69% |
+
+Per task DFlash2 is still slower on far-context copying at 8K (-11%) and 16K (-9%), on the 110K explanation (-11%) and on the 32K needle (-4%): its 2,048-token window cannot see text far back, which DSpark's full-attention layer can. The quality gate on the UD-Q4_K_M DFlash2 build (2026-12-01, before the threshold cap and the v0.4.1 changes were merged in; temperature 1, maximum effort): 14/14 math, 5/5 code, 4/4 vision, 1/1 tool call, all 52 retrieval facts at 9,261 to 142,855 tokens, identical greedy repeat. Details: verification/v0.5.0-preview.md.
+
+## Remaining
+
+Planned before v0.5.0 and for a public release:
+
+- Make the engine ready for public use, possibly under a new name: full customization from one place (presets, drafter choice and depth, context, prefill chunk, LoRA on/off and scale, vision, output limit) with clear defaults and validation, and setup that fetches what a preset needs.
+- LoopCD (loop contrastive decoding with an exact reference): built offline, not yet tested on the GPU.
+- The quality gate on `xs-q8` and on both DFlash2 presets with the pi adapter; `km-q8` at 260K with the released 4,096 prefill chunk.
+- DFlash2 for the UD-Q4_K_XL and FP16 presets, dead-row skipping for the UD-IQ4_XS coda experts, and a DFlash2 draft depth setting.
+- Far-context copying with DFlash2 (8K-16K edits): stricter prompt-lookup drafts or a far-context feature for the drafter.
+- Far-key attention with the matrix cores: the current kernel is issue-bound (every key is dequantized six times); it would speed up DSpark and DFlash2 alike at long context.
 
 ## v0.4 notes
 

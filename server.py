@@ -550,6 +550,184 @@ class ClosedReader:
         return b""
 
 
+# rati0's model_yield frees the memory for a build by saving the conversation with llama.cpp's slot API
+# (POST /slots/N?action=save, a file of the KV cache), unloading the server and restoring the file into
+# the next process. Loom has no slot files: it keeps the history in the process, and with elastic backing
+# it can return the weights while keeping that history (docs: serving/workflows/operate-model-server.md,
+# "Control weight residency independently"). So for a caller that asks with "in_place": true:
+#   save    records the conversation this process holds; no file is written; the answer says in_place;
+#   park    closes admission (drain), returns the weights, the image projector and idle workspace;
+#           the KV and prefix history stay (about 16 GiB freed on XS);
+#   restore reloads the weights, reopens admission and answers n_restored only for a save this same
+#           process answered (a restarted engine says 404, so the caller knows the conversation is gone).
+# A chat request that arrives while parked reopens admission first (the weights then load on demand), so a
+# caller that never restores cannot leave the engine closed. Without "in_place" the save is refused as
+# before, so callers that need a file they can restore after an unload (pause, h0t) see no change.
+SLOT_ROUTE = re.compile(rb"^/slots/(\d+)\?action=([a-z]+)$")
+SLOT_WAIT_SECONDS = 120
+_SLOTS = {"context": 0, "saved": {}, "parked": False, "lock": None}
+
+
+def slot_lock():
+    if _SLOTS["lock"] is None:
+        _SLOTS["lock"] = asyncio.Lock()
+    return _SLOTS["lock"]
+
+
+def loom_call(path, method, route, payload=None, timeout=30):
+    """One request to Loom's control API; (status, JSON body or {})."""
+    with contextlib.closing(UnixHTTPConnection(path, timeout=timeout)) as connection:
+        if payload is None:
+            connection.request(method, route)
+        else:
+            connection.request(method, route, json.dumps(payload), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        raw = response.read()
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        data = {}
+    return response.status, data if isinstance(data, dict) else {}
+
+
+def pool_memory(path):
+    """The pool's retained accounting from /v1/status (committed, releasing bytes)."""
+    _, data = loom_call(path, "GET", "/v1/status")
+    pools = data.get("server", {}).get("resources", {}).get("pools", [])
+    return pools[0].get("memory", {}).get("retained", {}) if pools else {}
+
+
+def wait_loom(path, done, what):
+    """Poll our model's status until done(status) holds; raise with `what` when it does not."""
+    until = time.monotonic() + SLOT_WAIT_SECONDS
+    while time.monotonic() < until:
+        status = model_status(path)
+        if status.get("error"):
+            raise RuntimeError(f"{what}: Loom reports {status['error']}")
+        if done(status):
+            return status
+        time.sleep(0.2)
+    raise RuntimeError(f"{what}: not done after {SLOT_WAIT_SECONDS} s")
+
+
+def loom_control(path, route, payload, what):
+    """A residency or admission call, retried while Loom answers 409 (another operation pending)."""
+    until = time.monotonic() + SLOT_WAIT_SECONDS
+    while True:
+        status, data = loom_call(path, "POST", route, payload)
+        if status in (200, 202):
+            return data
+        if status != 409 or time.monotonic() > until:
+            raise RuntimeError(f"{what}: Loom answered {status} {json.dumps(data)[:200]}")
+        time.sleep(0.2)
+
+
+def park_model(path):
+    """Drain, return weights and idle workspace; the history stays. Bytes released, bytes still held."""
+    before = pool_memory(path).get("committed_bytes", 0)
+    model = {"model": MODEL_ID}
+    loom_control(path, "/v1/models/drain", model, "drain")
+    _SLOTS["parked"] = True
+    wait_loom(path, lambda s: s.get("status", {}).get("admission") == "drained", "drain")
+    idle = lambda s: s.get("parameter_operation") == "idle"
+    status = model_status(path)
+    if status.get("parameters", {}).get("primary", {}).get("active"):
+        loom_control(path, "/v1/models/deactivate", model, "deactivate weights")
+        wait_loom(path, lambda s: idle(s) and not s.get("parameters", {}).get("primary", {}).get("active"),
+                  "deactivate weights")
+        status = model_status(path)
+    if status.get("parameters", {}).get("image", {}).get("active"):
+        loom_control(path, "/v1/models/deactivate", {**model, "component": "image"}, "deactivate projector")
+        wait_loom(path, lambda s: idle(s) and not s.get("parameters", {}).get("image", {}).get("active"),
+                  "deactivate projector")
+    loom_call(path, "POST", "/v1/pools/trim", {"pool": status.get("pool", "pool"), "target_bytes": 0})
+    until = time.monotonic() + SLOT_WAIT_SECONDS
+    while (memory := pool_memory(path)).get("releasing_bytes", 0) and time.monotonic() < until:
+        time.sleep(0.2)
+    after = memory.get("committed_bytes", 0)
+    return max(0, before - after), after
+
+
+def unpark_model(path, activate):
+    """Reopen admission; with activate, load the weights first so the next reply does not wait for them."""
+    model = {"model": MODEL_ID}
+    if activate:
+        loom_control(path, "/v1/models/activate", model, "activate weights")
+        wait_loom(path, lambda s: s.get("parameter_operation") == "idle"
+                  and s.get("parameters", {}).get("primary", {}).get("active"), "activate weights")
+    loom_control(path, "/v1/models/undrain", model, "undrain")
+    _SLOTS["parked"] = False
+
+
+def json_response(status, reason, payload):
+    body = json.dumps(payload).encode()
+    return (f"HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+
+
+def slot_error(status, reason, kind, message):
+    return json_response(status, reason, {"error": {"code": status, "type": kind, "message": message}})
+
+
+async def slot_action(path, slot, action, body):
+    """llama.cpp's slot actions, answered in place (see above)."""
+    try:
+        request = json.loads(body) if body else {}
+    except ValueError:
+        request = None
+    if not isinstance(request, dict):
+        return slot_error(400, "Bad Request", "invalid_request_error", "the body must be a JSON object")
+    filename = request.get("filename")
+    started = time.monotonic()
+    elapsed = lambda: round((time.monotonic() - started) * 1000, 1)
+    async with slot_lock():
+        try:
+            if action == "save":
+                if request.get("in_place") is not True or not isinstance(filename, str):
+                    return slot_error(501, "Not Implemented", "not_supported_error",
+                                      "Facthhorium keeps the conversation inside the engine process and writes no "
+                                      "slot files; send {\"filename\": ..., \"in_place\": true} to keep it in place")
+                tokens = _SLOTS["context"]
+                _SLOTS["saved"][filename] = tokens
+                log_relay(f"slot {slot} save in place: {filename}, {tokens} tokens")
+                return json_response(200, "OK", {"id_slot": slot, "filename": filename, "n_saved": tokens,
+                                                 "n_written": 0, "in_place": True, "timings": {"save_ms": elapsed()}})
+            if action == "park":
+                released, held = await asyncio.to_thread(park_model, path)
+                log_relay(f"slot {slot} park: released {released / 2**30:.2f} GiB, {held / 2**30:.2f} GiB still "
+                          f"held, {elapsed() / 1000:.1f} s")
+                return json_response(200, "OK", {"id_slot": slot, "parked": True, "released_bytes": released,
+                                                 "committed_bytes": held, "timings": {"park_ms": elapsed()}})
+            if action == "restore":
+                if _SLOTS["parked"]:
+                    await asyncio.to_thread(unpark_model, path, True)
+                if not isinstance(filename, str) or filename not in _SLOTS["saved"]:
+                    return slot_error(404, "Not Found", "not_found_error",
+                                      "this engine process holds no saved conversation by that name "
+                                      "(it was restarted, or never saved it)")
+                tokens = _SLOTS["saved"].pop(filename)
+                log_relay(f"slot {slot} restore in place: {filename}, {tokens} tokens, {elapsed() / 1000:.1f} s")
+                return json_response(200, "OK", {"id_slot": slot, "filename": filename, "n_restored": tokens,
+                                                 "n_read": 0, "in_place": True, "timings": {"restore_ms": elapsed()}})
+        except (OSError, RuntimeError, http.client.HTTPException) as exc:
+            log_relay(f"slot {slot} {action} failed: {exc}")
+            return slot_error(500, "Internal Server Error", "server_error", f"{action} failed: {exc}")
+    return slot_error(501, "Not Implemented", "not_supported_error", f"slot action {action!r} is not supported")
+
+
+async def reopen_if_parked(path):
+    """A chat request while parked: reopen admission; the weights load on demand."""
+    if not _SLOTS["parked"]:
+        return
+    async with slot_lock():
+        if _SLOTS["parked"]:
+            log_relay("chat request while parked: reopening admission")
+            try:
+                await asyncio.to_thread(unpark_model, path, False)
+            except (OSError, RuntimeError, http.client.HTTPException) as exc:
+                log_relay(f"reopening admission failed: {exc}")
+
+
 async def relay(path, client_reader, client_writer):
     upstream = None
     wrote_response = False
@@ -592,6 +770,16 @@ async def relay(path, client_reader, client_writer):
             await client_writer.drain()
             return
         body = await client_reader.readexactly(size)
+        target = lines[0].split(b" ")
+        slot = SLOT_ROUTE.match(target[1]) if len(target) > 2 and target[0] == b"POST" else None
+        if slot:
+            side = "downstream write"
+            client_writer.write(await slot_action(path, int(slot.group(1)), slot.group(2).decode(), body))
+            await client_writer.drain()
+            return
+        if is_chat:
+            side = "upstream request"
+            await reopen_if_parked(path)
         attempts = 3 if is_chat and body else 1
         for attempt in range(1, attempts + 1):
             try:
@@ -668,6 +856,8 @@ async def relay(path, client_reader, client_writer):
                 and not {b"content-length", b"transfer-encoding", b"content-encoding"} & resp_fields.keys()):
             timing = StreamTiming()
             frames = SSEFrames()
+        # a whole (non-streamed) chat answer: its usage is what a slot save in place reports
+        plain = bytearray() if is_chat and timing is None and error_status is None else None
         while True:
             side = "upstream read"
             if timing is None:
@@ -687,14 +877,24 @@ async def relay(path, client_reader, client_writer):
                 break
             if error_status is not None and len(error_body) <= 65536:
                 error_body.extend(piece[:65537 - len(error_body)])
+            if plain is not None:
+                plain = plain + piece if len(plain) + len(piece) <= 4 * 1024 * 1024 else None
             side = "downstream write"
             if frames is not None:
                 await frames.forward(piece, client_writer, timing)
             else:
                 client_writer.write(piece)
                 await client_writer.drain()
+        if plain is not None:
+            with contextlib.suppress(ValueError, UnicodeError, AttributeError):
+                usage = json.loads(plain).get("usage") or {}
+                if usage.get("prompt_tokens"):
+                    _SLOTS["context"] = usage["prompt_tokens"] + usage.get("completion_tokens", 0)
         if timing is not None:
             timing.record(started)
+            if timing.done and not timing.failed and timing.usage:
+                # what the engine holds after this reply: what a slot save in place reports
+                _SLOTS["context"] = timing.usage.get("prompt_tokens", 0) + timing.usage.get("completion_tokens", 0)
     except (OSError, EOFError, ValueError, asyncio.LimitOverrunError) as exc:
         log_relay(f"{side}: {type(exc).__name__} ({exc}); response_started={wrote_response}")
         with contextlib.suppress(OSError):

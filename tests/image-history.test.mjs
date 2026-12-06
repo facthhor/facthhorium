@@ -96,3 +96,13 @@ test("keeps the request's image bytes under the budget, in stable runs", () => {
   // The current results alone over the budget: drop everything droppable, send the rest as is.
   assert.equal(dropCount([1e6, 1e6], [30e6]), 2);
 });
+
+test("trims for the DFlash2 presets' ids too", () => {
+  const turns = Array.from({length:20},(_,n)=>[reply,observe(n)]).flat();
+  for (const id of ["inkling-2-dflash2-xs", "inkling-2-dflash2-km"]) {
+    const out = send({messages:turns},{model:{provider:"llamaswap",id}});
+    assert.ok(out, id);
+    assert.ok(images(out.messages) <= 16, id);
+  }
+});
+

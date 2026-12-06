@@ -13,8 +13,11 @@ const imageFloor = byteBudget / imageLimit;
 // Dropping one image per new screenshot would change early history on every
 // turn and force a full re-prefill.
 const run = byteBudget / 2;
-const routes = new Set([
+// Model ids served through Facthhorium. rati0's loader also adds every llama-swap id whose launcher is
+// serve-facthhorium.sh, so a renamed preset keeps its trim.
+export const routes = new Set([
   "inkling-2-facthhorium", "inkling-preview", "inkling-2-mini-loom", "inkling-2-mini-256k-vision",
+  "inkling-2-dflash2-xs", "inkling-2-dflash2-km",
 ]);
 const observationTools = new Set([
   "look", "computer_capture", "computer_wait", "computer_input", "browser_capture", "browser_action",

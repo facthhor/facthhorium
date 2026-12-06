@@ -2,7 +2,9 @@
 
 Facthhorium runs Inkling 2 Mini on AMD GPUs with Loom, and Qwen4-35B-A3B with a patched Super ROC. It was tested on the Radeon 8060S (gfx1151).
 
-This is v0.5.1-preview, a pre-release. It adds a second model on a second engine: `FACTHHORIUM_MODEL=qwen4` serves Qwen4-35B-A3B (Unsloth's UD-IQ4_XS) with its own kernels, a patched [Super ROC](https://github.com/kingjones30/superroc) in a ROCm 7.2.4 container, behind the same relay; Inkling 2 Mini and its Loom programs are unchanged. With a Q8 KV cache added to Super ROC it holds a 225,280-token context with vision and MTP drafting on a 32 GB machine, decodes at 73-87 tokens/s on short replies and prefills about 1,170 tokens/s at 117K-179K tokens (see [Qwen4 on Super ROC](#qwen4-on-super-roc)). For Inkling, v0.5.1 skips dead verify rows in the UD-IQ4_XS coda experts too, sets Loom's memory budget from `FACTHHORIUM_MEMORY`, logs why a turn missed the prefix cache, and keeps a slot "save" in place for rati0's model_yield (park and restore instead of unload).
+This is v0.5.2-preview, a pre-release. Qwen4 (`FACTHHORIUM_MODEL=qwen4`) now runs ISTA-DASLab's [GSQ-RCO IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) weights by default: 2.4 GiB less GPU memory than Unsloth's UD-IQ4_XS at the same context, about the same decode speed after new i-quant expert kernels (70-81 tokens/s on short replies), and 0.6-1.8% higher wikitext perplexity. The memory goes to context: the default is now 327,680 tokens (was 225,280), which leaves about 4 GiB of system memory on a 32 GB machine, and retrieval found all 4 facts at 318,054 tokens. The model's own window is a native 1,048,576 tokens (no RoPE scaling), and `FACTHHORIUM_CONTEXT` now accepts up to that. `FACTHHORIUM_WEIGHTS=ud-iq4xs` keeps the v0.5.1 weights. Inkling 2 Mini is unchanged. See [Qwen4 on Super ROC](#qwen4-on-super-roc).
+
+v0.5.1-preview: It adds a second model on a second engine: `FACTHHORIUM_MODEL=qwen4` serves Qwen4-35B-A3B (Unsloth's UD-IQ4_XS) with its own kernels, a patched [Super ROC](https://github.com/kingjones30/superroc) in a ROCm 7.2.4 container, behind the same relay; Inkling 2 Mini and its Loom programs are unchanged. With a Q8 KV cache added to Super ROC it holds a 225,280-token context with vision and MTP drafting on a 32 GB machine, decodes at 73-87 tokens/s on short replies and prefills about 1,170 tokens/s at 117K-179K tokens (see [Qwen4 on Super ROC](#qwen4-on-super-roc)). For Inkling, v0.5.1 skips dead verify rows in the UD-IQ4_XS coda experts too, sets Loom's memory budget from `FACTHHORIUM_MEMORY`, logs why a turn missed the prefix cache, and keeps a slot "save" in place for rati0's model_yield (park and restore instead of unload).
 
 v0.5.0-preview: Its default presets, `km-q8` (UD-Q4_K_M) and `xs-q8` (UD-IQ4_XS), decode with the [DFlash2](#dflash2) drafter instead of DSpark: faster than DSpark on average at every context length tested, from short prompts (+28%) to 260,761 tokens (+49% to +69%). LoRA adapters now work with every preset, including UD-IQ4_XS. The v0.4 DSpark presets remain (`km-q8-dspark`, `xs-q8-dspark`, `xl-q8` and the FP16 presets). You choose the preset, the context, vision on or off, the draft depth (DSpark presets), the default output limit and an optional LoRA adapter from the server's environment (see [Settings](#settings)). The default runs UD-Q4_K_M with a Q8 cache, DFlash2 and a 262,144-token context. What is still missing before a final release is listed under [Remaining](#remaining).
 
@@ -98,25 +100,38 @@ Relay diagnostics and timing records go to `llama-server.log` in the log directo
 
 ## Qwen4 on Super ROC
 
-`FACTHHORIUM_MODEL=qwen4` serves Qwen4-35B-A3B instead of Inkling 2 Mini, on a separate engine with its own kernels: [Super ROC](https://github.com/kingjones30/superroc) 0.22.2 (MIT) with `superroc/facthhorium-qwen4.patch`, run in a ROCm 7.2.4 container (podman) behind the same relay. The patch lets Super ROC read Unsloth's UD-IQ4_XS GGUF, a llama.cpp file (IQ4_XS experts, Q6_K and Q5_K tensors), and adds a Q8 KV cache: int8 values with one FP16 scale per 32, 544 bytes per 512-value row instead of 1,024, so 225,280 tokens fit with vision and MTP drafting. Drafts come from ggml-org's Q8_0 MTP head; the model file's own MTP block drafted 4-11% slower.
+`FACTHHORIUM_MODEL=qwen4` serves Qwen4-35B-A3B instead of Inkling 2 Mini, on a separate engine with its own kernels: [Super ROC](https://github.com/kingjones30/superroc) 0.22.2 (MIT) with `superroc/facthhorium-qwen4.patch`, run in a ROCm 7.2.4 container (podman) behind the same relay. The patch lets Super ROC read two llama.cpp GGUFs and adds a Q8 KV cache: int8 values with one FP16 scale per 32, 544 bytes per 512-value row instead of 1,024 (12.35 KiB per token of context). `FACTHHORIUM_WEIGHTS` picks the trunk:
 
-Setup (Linux, podman with access to `/dev/kfd` and `/dev/dri`). Build the engine and its runtime image, which installs `runtime/superroc`, then fetch the model's two shards (the model and its per-layer n-gram table), the MTP head and the BF16 projector (Super ROC reads only the BF16 one):
+- `gsq-iq3xxs` (default): ISTA-DASLab's [GSQ-RCO IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (Apache-2.0), 3.25 bits per weight. A gradient-based search picked a type per tensor: IQ1_M to IQ3_S for the routed experts, IQ4_XS to Q8_0 for the dense tensors. The patch decodes all of these, repacks the one IQ1_M layer to Q6_K exactly when it loads, and keeps the BF16 token embedding exact. 327,680 tokens of context fit with vision and MTP drafting and leave about 4 GiB of system memory.
+- `ud-iq4xs`: Unsloth's UD-IQ4_XS (IQ4_XS experts, Q6_K and Q5_K tensors), the v0.5.1 weights: 225,280 tokens leave about 2 GiB.
+
+Drafts come from ggml-org's Q8_0 MTP head; the UD-IQ4_XS file's own MTP block drafted 4-11% slower.
+
+Setup (Linux, podman with access to `/dev/kfd` and `/dev/dri`). Build the engine and its runtime image, which installs `runtime/superroc`, then fetch the model's two shards (the model and its per-layer n-gram table), the MTP head and the BF16 projector (Super ROC reads only the BF16 one). Both trunks read the same n-gram table, Unsloth's IQ4_NL copy of the checkpoint tensor; for GSQ it is saved under the GSQ shard-2 name (ISTA-DASLab ships it at BF16, 41 GB, which Super ROC reads at twice the disk bytes per token, or at Q8_0, which Super ROC does not read). The table is looked up from disk per token and takes no GPU memory.
 
 ```sh
 ./superroc/build.sh
-curl -fL 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf' -o parameter/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
-curl -fL 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf' -o parameter/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+curl -fL 'https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/97be0ad8caca2bdc547333da095d8551bc8019c2/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf' -o parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+curl -fL 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf' -o parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
 curl -fL 'https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e/mtp-Qwen4-35B-A3B-Q8_0.gguf' -o parameter/mtp-Qwen4-35B-A3B-Q8_0.gguf
 curl -fL 'https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF/resolve/3806b2c58a2c692a3a9aa0f5ad8bb52ccea06f84/mmproj-Qwen4-35B-A3B-BF16.gguf' -o parameter/mmproj-Qwen4-35B-A3B-BF16.gguf
 FACTHHORIUM_MODEL=qwen4 ./serve.sh 8080
 ```
 
-SHA-256: shard 1 `513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c` (20.5 GB), shard 2 `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` (11.5 GB), MTP head `665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4` (2.0 GB), projector `1beaf1fe78ba5a6adfbcf3dd58e40997562f015bb1c126253d55fd11f4d186ab` (0.9 GB). The files in `parameter/` may be symlinks: each is mounted into the container by its real path.
+For `FACTHHORIUM_WEIGHTS=ud-iq4xs`, fetch Unsloth's shard 1 as well and keep the table under its own name:
+
+```sh
+curl -fL 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf' -o parameter/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+ln -s Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf parameter/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+```
+
+SHA-256: GSQ shard 1 `187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d` (15.5 GB), UD-IQ4_XS shard 1 `513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c` (20.5 GB), the n-gram table (UD-IQ4_XS shard 2) `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` (11.5 GB), MTP head `665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4` (2.0 GB), projector `1beaf1fe78ba5a6adfbcf3dd58e40997562f015bb1c126253d55fd11f4d186ab` (0.9 GB). The files in `parameter/` may be symlinks: each is mounted into the container by its real path.
 
 | Variable | Values | Default |
 |---|---|---|
+| `FACTHHORIUM_WEIGHTS` | `gsq-iq3xxs` or `ud-iq4xs` | `gsq-iq3xxs` |
 | `FACTHHORIUM_KV` | `q8` or `f16` | `q8` |
-| `FACTHHORIUM_CONTEXT` | 2,048 to 262,144 | 225,280 (`q8`), 65,536 (`f16`): the largest tested on 32 GB |
+| `FACTHHORIUM_CONTEXT` | 2,048 to 1,048,576 (the model's native window) | `q8`: 327,680 (GSQ, about 4 GiB of system memory left on 32 GB) or 225,280 (UD-IQ4_XS, about 2 GiB); `f16`: 65,536 |
 | `FACTHHORIUM_VISION` | `on` or `off`; off never loads the projector | `on` |
 | `FACTHHORIUM_DRAFT_DEPTH` | MTP draft tokens per step, 0 to 3; 0 turns MTP off; 2 is the tested depth | 2 |
 | `FACTHHORIUM_MAX_TOKENS` | output limit for requests that don't set `max_tokens`; Super ROC also cuts every reply to the context left | 32,768, or half a smaller context |
@@ -128,7 +143,20 @@ SHA-256: shard 1 `513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b81312
 
 `FACTHHORIUM_PRESET` and `FACTHHORIUM_LORA` are Inkling settings and are refused with `qwen4`. The served model id is `qwen4-35b-a3b` (`RATI0_LOOM_MODEL_ID` overrides it); any requested model name is accepted. Super ROC's output goes to `facthhorium-superroc.log`, the relay's lines and speed records to `llama-server.log`, as for Inkling.
 
-Measured on 2026-12-06 with desktop applications open, at the default settings (Q8 KV, 225,280 context, MTP depth 2, vision on), greedy decoding. The llama.cpp column is the same file under llama.cpp 1579b0254 (Vulkan) with `q8_0` K/V, MTP depth 2 and the same context, measured in earlier sessions:
+GSQ against UD-IQ4_XS, measured on 2026-12-06 in one session with the same engine build (Q8 KV, 225,280 context, MTP depth 2, vision on, greedy 700-token replies), and GSQ at the new default through rati0's launcher (details in `verification/v0.5.2-preview.md`):
+
+| | UD-IQ4_XS | GSQ-RCO IQ3_XXS |
+|---|---:|---:|
+| GPU memory (GTT) after load, 225,280 context | 25,083 MiB | 22,637 MiB |
+| Decode, code / prose / math / list | 76.1 / 71.1 / 78.4 / 66.7 tokens/s | 71.9 / 70.0 / 79.3 / 68.8 tokens/s |
+| Decode after a 7,192-token prompt | 71.8 tokens/s | 67.7 tokens/s |
+| Wikitext perplexity, 2K / 8K chunks / token by token | 5.349 / 5.711 / 7.165 | 5.422 / 5.796 / 7.206 |
+| Default context, system memory available after load | 225,280: 2.0-2.2 GiB | 327,680: 3.8-4.3 GiB |
+| Retrieval (4 facts) | 4/4 to 178,998 tokens | 4/4 to 318,054 tokens (prefill 1,010 tokens/s, then 65.7 tokens/s decode) |
+
+The 8K and token-by-token GSQ perplexities were measured with the embedding stored as Q8_0 (the shipped BF16 embedding scored 0.45% lower on 2K chunks). In the same session GSQ also passed 4/4 vision checks and the tool call. ISTA-DASLab reports 99.6% of the BF16 model's task average for this build (AIME25, GPQA-Diamond, LiveCodeBench v6), and the same within noise as its larger IQ3_S build.
+
+The v0.5.1-preview measurements of UD-IQ4_XS, on 2026-12-06 with desktop applications open at its defaults (Q8 KV, 225,280 context, MTP depth 2, vision on), greedy decoding. The llama.cpp column is the same file under llama.cpp 1579b0254 (Vulkan) with `q8_0` K/V, MTP depth 2 and the same context, measured in earlier sessions:
 
 | | Facthhorium (Super ROC) | llama.cpp |
 |---|---:|---:|
@@ -191,7 +219,7 @@ Per task DFlash2 is still slower on far-context copying at 8K (-11%) and 16K (-9
 
 Planned before v0.5.0 and for a public release:
 
-- Qwen4: keep a conversation across a model_yield (Super ROC's component-cache snapshots need pinned memory, which the container's default 8 MiB memlock limit refuses; a raised limit or a native build would allow rewinds and restores); run without the container once the host's ROCm matches 7.2; MTP depths 1 and 3 and FP16 above 65,536 tokens are untested.
+- Qwen4: keep a conversation across a model_yield (Super ROC's component-cache snapshots need pinned memory, which the container's default 8 MiB memlock limit refuses; a raised limit or a native build would allow rewinds and restores); run without the container once the host's ROCm matches 7.2; MTP depths 1 and 3, FP16 above 65,536 tokens and requests above 318,054 tokens are untested; a native IQ1_M tile instead of the Q6_K repack (0.3 GB on GSQ IQ3_XXS); the GSQ IQ2_S, Q2_K_XL and IQ3_S builds are untested.
 
 - Make the engine ready for public use, possibly under a new name: full customization from one place (presets, drafter choice and depth, context, prefill chunk, LoRA on/off and scale, vision, output limit) with clear defaults and validation, and setup that fetches what a preset needs.
 - LoopCD (loop contrastive decoding with an exact reference): built offline, not yet tested on the GPU.

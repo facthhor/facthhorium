@@ -5,3 +5,5 @@ The `.loom` programs, `facthhorium.json`, `llm_config.json`, and `weights.loom` 
 The Inkling model package is Apache-2.0. The hrx-system source is Apache-2.0 WITH LLVM-exception. loom-skills is MIT. Runtime binaries and model weights are not included.
 
 The v0.3 program is based on loom-fun’s DSpark port at revision 4e018e88a3aa. The XL target and DSpark draft file are distributed by unsloth/Inkling-2-Mini-GGUF. The model card records their source revision.
+
+The Qwen4 backend runs Super ROC (kingjones30/superroc, MIT; see `licenses/SUPERROC-MIT-LICENSE`), which `superroc/build.sh` fetches at a pinned commit and patches with `superroc/facthhorium-qwen4.patch`, a modified derivative of its source. The Qwen4 model files are distributed by unsloth, ggml-org and kingjones777 on Hugging Face and are not included.

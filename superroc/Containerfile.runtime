@@ -1,0 +1,7 @@
+# Runtime image for the Qwen4 backend: the ROCm 7.2.4 userspace Super ROC 0.22.2 was built for (Ubuntu 24.04).
+# The host only provides the kernel driver (/dev/kfd, /dev/dri). server.py mounts the engine binary and the model files.
+FROM docker.io/rocm/dev-ubuntu-24.04:7.2.4
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      hip-runtime-amd hipblas rocblas hipblaslt \
+      libcurl4t64 libicu74 libpng16-16t64 libjpeg-turbo8 libwebp7 libssl3t64 libgomp1 zlib1g \
+    && rm -rf /var/lib/apt/lists/*

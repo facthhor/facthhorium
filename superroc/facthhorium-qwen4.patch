@@ -1,0 +1,1096 @@
+diff --git a/src/cli/serve/text_model_runner.cpp b/src/cli/serve/text_model_runner.cpp
+index 9171e85..3db6926 100644
+--- a/src/cli/serve/text_model_runner.cpp
++++ b/src/cli/serve/text_model_runner.cpp
+@@ -328,11 +328,24 @@ std::size_t HostSnapshotBudgetBytes() {
+   return ClampToSize(HostAvailableBytes() / 2);
+ }
+ 
++// FACTHHORIUM: the 4 GiB headroom suits 128 GB machines. On a 32 GB box a
++// model that leaves ~4 GiB free gets no cache at all, and the cache setup then
++// aborts the load. FACTHHORIUM_CACHE_HEADROOM_MIB (256..65536) overrides it;
++// unset keeps kHostSnapshotHeadroomBytes.
++std::uint64_t SnapshotHeadroomBytes() {
++  static const std::uint64_t value = [] {
++    const char* env = std::getenv("FACTHHORIUM_CACHE_HEADROOM_MIB");
++    const long mib = env != nullptr ? std::strtol(env, nullptr, 10) : 0;
++    return mib >= 256 && mib <= 65536 ? static_cast<std::uint64_t>(mib) << 20
++                                      : kHostSnapshotHeadroomBytes;
++  }();
++  return value;
++}
++
+ std::size_t HostSnapshotCeilingBytes() {
+   const auto available = HostAvailableBytes();
+-  return ClampToSize(available > kHostSnapshotHeadroomBytes
+-                         ? available - kHostSnapshotHeadroomBytes
+-                         : 0);
++  const auto headroom = SnapshotHeadroomBytes();
++  return ClampToSize(available > headroom ? available - headroom : 0);
+ }
+ 
+ std::optional<std::size_t> DefaultSnapshotFloorBytes() {
+@@ -375,9 +388,8 @@ std::size_t SystemSnapshotCeilingBytes() {
+   const auto available = MeminfoAvailableBytes(ReadMeminfoText());
+   if (!available.has_value())
+     return HostSnapshotCeilingBytes();
+-  return ClampToSize(*available > kHostSnapshotHeadroomBytes
+-                         ? *available - kHostSnapshotHeadroomBytes
+-                         : 0);
++  const auto headroom = SnapshotHeadroomBytes();
++  return ClampToSize(*available > headroom ? *available - headroom : 0);
+ }
+ 
+ namespace {
+diff --git a/src/models/qwen/chat_template.cpp b/src/models/qwen/chat_template.cpp
+index 5ffb849..6e7327b 100644
+--- a/src/models/qwen/chat_template.cpp
++++ b/src/models/qwen/chat_template.cpp
+@@ -115,7 +115,9 @@ bool IsQwen38ReasoningTemplate(std::string_view value) {
+ }
+ 
+ bool IsQwen4Template(std::string_view value) {
+-  return TemplateSha256(value) == QwenChatTemplate::Qwen4TemplateSha256();
++  const std::string hash = TemplateSha256(value);
++  return hash == QwenChatTemplate::Qwen4TemplateSha256() ||
++         hash == QwenChatTemplate::Qwen4UnslothTemplateSha256();
+ }
+ 
+ bool IsQwen4Artifact(const core::GgufReader& reader) {
+@@ -732,7 +734,7 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
+       return nullptr;
+     }
+     const std::string sha = TemplateSha256(*template_str);
+-    if (sha != Qwen4TemplateSha256()) {
++    if (sha != Qwen4TemplateSha256() && sha != Qwen4UnslothTemplateSha256()) {
+       if (error_msg != nullptr) {
+         *error_msg =
+             "Qwen4 chat template SHA-256 is not the pinned template: " + sha;
+diff --git a/src/models/qwen/chat_template.hpp b/src/models/qwen/chat_template.hpp
+index 9c6471a..0c9da24 100644
+--- a/src/models/qwen/chat_template.hpp
++++ b/src/models/qwen/chat_template.hpp
+@@ -258,6 +258,14 @@ public:
+     return "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f";
+   }
+ 
++  // FACTHHORIUM: Unsloth's Qwen4-35B-A3B GGUFs (UD-IQ4_XS, 11,373 chars). Same
++  // rendered text as the pinned template: it only keeps <think> inside the
++  // {% generation %} loss mask, which inference never reads.
++  [[nodiscard]] static constexpr std::string_view
++  Qwen4UnslothTemplateSha256() noexcept {
++    return "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78";
++  }
++
+   // GLIMMER: both muse-glimmer GGUFs carry this template.
+   [[nodiscard]] static constexpr std::string_view
+   MuseGlimmerTemplateSha256() noexcept {
+diff --git a/src/models/qwen38_flash_next/continuation_layout.cpp b/src/models/qwen38_flash_next/continuation_layout.cpp
+index a48ae51..7c91bcb 100644
+--- a/src/models/qwen38_flash_next/continuation_layout.cpp
++++ b/src/models/qwen38_flash_next/continuation_layout.cpp
+@@ -1,4 +1,5 @@
+ #include "src/models/qwen38_flash_next/continuation_layout.hpp"
++#include "src/models/qwen38_flash_next/kv_format.hpp"
+ 
+ #include <algorithm>
+ #include <map>
+@@ -57,9 +58,9 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
+               sizeof(float),
+           layer);
+     } else {
+-      add(ContinuationPart::kKey, std::size_t{c.AttentionKvDim()} * 2, 0,
++      add(ContinuationPart::kKey, KvRowBytes(c.AttentionKvDim()), 0,  // FACTHHORIUM
+           layer);
+-      add(ContinuationPart::kValue, std::size_t{c.AttentionKvDim()} * 2, 0,
++      add(ContinuationPart::kValue, KvRowBytes(c.AttentionKvDim()), 0,  // FACTHHORIUM
+           layer);
+       add(ContinuationPart::kPooledKeys, std::size_t{c.indexer_head_dim} * 2, 0,
+           layer);
+@@ -72,8 +73,8 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
+     add(ContinuationPart::kPleHistory, 0,
+         std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float));
+   if (mtp) {
+-    add(ContinuationPart::kDraftKey, std::size_t{c.AttentionKvDim()} * 2, 0);
+-    add(ContinuationPart::kDraftValue, std::size_t{c.AttentionKvDim()} * 2, 0);
++    add(ContinuationPart::kDraftKey, KvRowBytes(c.AttentionKvDim()), 0);  // FACTHHORIUM
++    add(ContinuationPart::kDraftValue, KvRowBytes(c.AttentionKvDim()), 0);  // FACTHHORIUM
+     add(ContinuationPart::kDraftPooledKeys, std::size_t{c.indexer_head_dim} * 2,
+         0);
+     add(ContinuationPart::kDraftRawKeys, 0,
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/batch.cpp b/src/models/qwen38_flash_next/kernels/rocm/batch.cpp
+index a1c8e6c..9e4651c 100644
+--- a/src/models/qwen38_flash_next/kernels/rocm/batch.cpp
++++ b/src/models/qwen38_flash_next/kernels/rocm/batch.cpp
+@@ -47,6 +47,8 @@ WeightType EmbeddingType(core::GgmlType type) {
+       return WeightType::kQ8_0;
+     case core::GgmlType::kF32:
+       return WeightType::kF32;
++    case core::GgmlType::kQ5_K:  // FACTHHORIUM: in-place Q5_K embedding
++      return WeightType::kQ5_K;
+     default:
+       throw std::logic_error("unsupported Flash-Next embedding format");
+   }
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/device_model.cpp b/src/models/qwen38_flash_next/kernels/rocm/device_model.cpp
+index 54c96fc..6ccdcc2 100644
+--- a/src/models/qwen38_flash_next/kernels/rocm/device_model.cpp
++++ b/src/models/qwen38_flash_next/kernels/rocm/device_model.cpp
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <chrono>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -497,14 +498,85 @@ struct Uploader {
+     return d;
+   }
+ 
++  // FACTHHORIUM: requantize a small K-quant matrix to Q8_0 on the host. The
++  // UD-IQ4_XS file's in-file MTP block stores its hyper-connection mixers as
++  // Q5_K; the mixer kernels (W8A8 down, Q8_1 up) read Q8_0 blocks, which is
++  // also what the Q8_0 MTP sidecar gives them. ~2 MiB per matrix. Same
++  // allocation size in the measure and real passes.
++  DeviceTensor CopyHostQ8_0(const TensorRef& t) {
++    DeviceTensor d;
++    if (t.empty() || !ok) {
++      return d;
++    }
++    if (t.cols % 32 != 0 || t.experts != 1) {
++      Fail("Q8_0 requantization needs 32-aligned rows: " +
++           std::string(t.name));
++      return d;
++    }
++    const std::size_t row_bytes = static_cast<std::size_t>(t.cols / 32) * 34;
++    const std::size_t size = row_bytes * static_cast<std::size_t>(t.rows);
++    void* ptr = nullptr;
++    if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
++      Fail("device allocation failed for " + std::string(t.name));
++      return d;
++    }
++    if (Measuring()) {
++      return d;
++    }
++    allocations.push_back(ptr);
++    bytes += size + kTailMargin;
++    std::vector<float> rows;
++    if (!HostF32Rows(t, &rows)) {
++      Fail("host dequantisation failed for " + std::string(t.name));
++      return d;
++    }
++    std::vector<std::uint8_t> q(size);
++    const std::size_t blocks = rows.size() / 32;
++    for (std::size_t b = 0; b < blocks; ++b) {
++      const float* x = rows.data() + b * 32;
++      float amax = 0.0F;
++      for (int i = 0; i < 32; ++i) {
++        amax = std::max(amax, std::abs(x[i]));
++      }
++      const float scale = amax / 127.0F;
++      const float inv = scale != 0.0F ? 1.0F / scale : 0.0F;
++      std::uint8_t* out = q.data() + b * 34;
++      const std::uint16_t h = superroc::quant::FloatToFp16(scale);
++      std::memcpy(out, &h, sizeof(h));
++      for (int i = 0; i < 32; ++i) {
++        out[2 + i] = static_cast<std::uint8_t>(
++            static_cast<std::int8_t>(std::lround(x[i] * inv)));
++      }
++    }
++    if (hipMemcpy(ptr, q.data(), size, hipMemcpyHostToDevice) != hipSuccess) {
++      Fail("Q8_0 upload failed for " + std::string(t.name));
++      return d;
++    }
++    (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin,
++                         nullptr);
++    d.data = ptr;
++    d.type = core::GgmlType::kQ8_0;
++    d.cols = static_cast<std::uint32_t>(t.cols);
++    d.rows = static_cast<std::uint32_t>(t.rows);
++    d.experts = 1;
++    max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
++    return d;
++  }
++
++  DeviceTensor MixerMatrix(const TensorRef& t) {
++    return t.type == core::GgmlType::kQ5_K ? CopyHostQ8_0(t) : Copy(t);
++  }
++
+   DeviceMixer Mixer(const HcMixer& m) {
+-    DeviceMixer d{Copy(m.norm), Copy(m.down), Copy(m.up), {}};
++    DeviceMixer d{Copy(m.norm), MixerMatrix(m.down), MixerMatrix(m.up), {}};
+     // Qwen4 GGUFs merge the inject rows into the down projection, so they
+     // arrive as BF16 or Q8_0 views. Four rows: expand them to F32 so the
+     // combines apply them like Flash-Next's F32 inject (exact widening).
++    // FACTHHORIUM: the in-file MTP block's Q5_K inject rows expand the same way.
+     if (!m.inject.empty() && m.inject.type != core::GgmlType::kF32 &&
+         (m.inject.type == core::GgmlType::kBF16 ||
+-         m.inject.type == core::GgmlType::kQ8_0) &&
++         m.inject.type == core::GgmlType::kQ8_0 ||
++         m.inject.type == core::GgmlType::kQ5_K) &&
+         !Measuring()) {
+       std::vector<float> rows;
+       if (!HostF32Rows(m.inject, &rows)) {
+@@ -637,6 +709,16 @@ struct Uploader {
+       if (LfxKeepQ6KHead(t.type, t.cols, is_head, LfxQ6KHead())) {
+         return Copy(t);
+       }
++      // FACTHHORIUM: a Q5_K token_embd stays quantized (the lookup decodes
++      // rows in place): 0.33 GiB instead of 1.89 GiB of F32 on Qwen4-35B.
++      // FACTHHORIUM_EMBD_F32=1 restores the host F32 expansion for A/B runs.
++      if (!is_head && t.type == core::GgmlType::kQ5_K &&
++          t.cols % 256 == 0) {
++        const char* f32 = std::getenv("FACTHHORIUM_EMBD_F32");
++        if (f32 == nullptr || f32[0] != '1') {
++          return Copy(t);
++        }
++      }
+       // A ROCmFP4 table is expanded only in its embedding role: an FP4
+       // output head stays packed and runs through the FP4 head readers.
+       const bool fp4_embedding =
+@@ -671,7 +753,10 @@ struct Uploader {
+       // copy to read (see PlanDraftHead). The stock sidecar leaves it empty
+       // and drafts borrow the trunk head. Upload it by the head gate so a
+       // Q6_K/ROCmFP4 head stays quantized exactly like the trunk's.
+-      if (!mtp->output.empty()) {
++      // FACTHHORIUM: drafts read this copy only with
++      // SUPERROC_FN_DRAFT_HEAD=sidecar (see draft_head()); otherwise it sat
++      // unused on the device: 540 MB for the ggml-org Q8_0 Qwen4 sidecar.
++      if (!mtp->output.empty() && DraftHeadSidecar()) {
+         u.mtp_output = copy_embedding(mtp->output, true);
+       }
+     }
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
+index 02405c5..cab0d4f 100644
+--- a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
++++ b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
+@@ -250,6 +250,12 @@ WeightType SmallType(GgmlType type) {
+   }
+ }
+ 
++// FACTHHORIUM: the embedding lookup also reads a Q5_K table in place (see
++// RowElement); SmallType stays as it was so no GEMM path sees Q5_K.
++WeightType EmbedType(GgmlType type) {
++  return type == GgmlType::kQ5_K ? WeightType::kQ5_K : SmallType(type);
++}
++
+ // kVecBatch lives in executor.hpp (the MakePrefillCheckpoint max_tail
+ // default names it); kPairTailRows is the pair capture's widened tail.
+ 
+@@ -1934,6 +1940,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+   s->attention_.resize(c.num_layers);
+   auto& a = s->allocations_;
+   const std::size_t kv_row = c.AttentionKvDim();
++  // FACTHHORIUM: cache rows in the active format (KvQ8), counted in halves.
++  const std::size_t kv_halves = KvRowBytes(kv_row) / sizeof(__half);
+   const std::size_t conv_elems =
+       static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
+   const std::size_t state_elems = static_cast<std::size_t>(c.ssm_num_v_heads) *
+@@ -1946,11 +1954,12 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+       l.state = Alloc<float>(a, state_elems, error_msg, &s->allocated_bytes_);
+     } else {
+       auto& at = s->attention_[il];
++      // FACTHHORIUM: kv_halves is kv_row with F16 rows, 17/32 of it with Q8.
+       at.k_cache =
+-          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
++          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_halves,
+                         error_msg, &s->allocated_bytes_);
+       at.v_cache =
+-          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
++          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_halves,
+                         error_msg, &s->allocated_bytes_);
+       at.index_k = Alloc<float>(
+           a, static_cast<std::size_t>(s->index_capacity_) * c.indexer_head_dim,
+@@ -1973,10 +1982,10 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+         a, static_cast<std::size_t>(options_.max_speculative) * c.HcDim(),
+         error_msg, &s->allocated_bytes_);
+     s->mtp_.k_cache =
+-        Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
++        Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_halves,
+                       error_msg, &s->allocated_bytes_);
+     s->mtp_.v_cache =
+-        Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
++        Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_halves,
+                       error_msg, &s->allocated_bytes_);
+     s->mtp_.index_k =
+         Alloc<float>(a, std::size_t{s->index_capacity_} * c.indexer_head_dim,
+@@ -2140,8 +2149,9 @@ std::size_t Executor::SessionBytes(
+       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
+   const std::size_t ple =
+       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
++  // FACTHHORIUM: K and V rows in the active cache format (KvQ8).
+   const std::size_t kv =
+-      2 * std::size_t{max_context} * c.AttentionKvDim() * sizeof(__half);
++      2 * std::size_t{max_context} * KvRowBytes(c.AttentionKvDim());
+   const std::size_t index =
+       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
+           c.indexer_head_dim * sizeof(float) +
+@@ -3325,6 +3335,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
+       case GgmlType::kQ6_K:  // Qwen4 Q4_K_M down experts
+         rc = qfn_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
+         break;
++      case GgmlType::kIQ4_XS:  // FACTHHORIUM: UD-IQ4_XS gate/up experts
++        rc = qfn_mmq_iq4_xs_moe_raw(w.data, x, ids, out, M, K, T, E, U,
++                                    stream_);
++        break;
+       case GgmlType::kQ5_1:
+         rc = qfn_mmq_q5_1_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
+         break;
+@@ -4116,6 +4130,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
+         !projections_ready && n_tokens >= kWidePrefillRows &&
+         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
+         !FnInt4Applies(l.attn_qkv, n_tokens) && l.attn_qkv.rows == 13312 &&
++        !KvQ8() &&  // FACTHHORIUM: this fused epilogue writes F16 rows
+         l.attn_qkv.cols == 2560 && c.num_heads == 24 && c.num_kv_heads == 2 &&
+         c.head_dim == 256 && c.rotary_dim == 64;
+     if (fused_projection) {
+@@ -5190,7 +5205,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
+                "token upload", error_msg)) {
+       return false;
+     }
+-    EmbedTokens(model_->token_embd().data, SmallType(model_->token_embd().type),
++    EmbedTokens(model_->token_embd().data, EmbedType(model_->token_embd().type),
+                 s_.tokens, s_.res, n, c.hidden_size, c.hc_count, stream_);
+     session.vision_input_.Inject(s_.res, start_pos, n, c.hidden_size,
+                                  c.hc_count, stream_);
+@@ -5520,7 +5535,11 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
+   h.full_attention_interval = c.full_attention_interval;
+   h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();
+   h.state_elems = c.ssm_num_v_heads * c.ssm_head_dim * c.ssm_head_dim;
+-  h.kv_row = c.AttentionKvDim();
++  // FACTHHORIUM: the snapshot walk sizes cache rows as kv_row halves; Q8
++  // rows are KvRowBytes/2 halves, which also keeps F16 and Q8 snapshots
++  // from matching each other's geometry.
++  h.kv_row = static_cast<std::uint32_t>(KvRowBytes(c.AttentionKvDim()) /
++                                        sizeof(__half));
+   h.indexer_head_dim = c.indexer_head_dim;
+   h.compress_ratio = c.compress_ratio;
+   h.hc_dim = c.HcDim();
+@@ -6394,7 +6413,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
+   }
+   EmbedTokens(model_->mtp_token_embd().empty() ? model_->token_embd().data
+                                                : model_->mtp_token_embd().data,
+-              SmallType(model_->mtp_token_embd().empty()
++              EmbedType(model_->mtp_token_embd().empty()
+                             ? model_->token_embd().type
+                             : model_->mtp_token_embd().type),
+               s_.tokens, s_.mtp_embd, n, c.hidden_size, 1, stream_);
+@@ -6628,6 +6647,9 @@ std::size_t DevBytes(const DeviceTensor& t) {
+     case GgmlType::kQ6_K:
+       row = static_cast<std::size_t>(t.cols / 256) * 210;
+       break;
++    case GgmlType::kIQ4_XS:  // FACTHHORIUM
++      row = static_cast<std::size_t>(t.cols / 256) * 136;
++      break;
+     case GgmlType::kQ4_0_ROCMFP4:
+       row = static_cast<std::size_t>(t.cols / 32) * 18;
+       break;
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
+index 5dd8e6a..b1ed094 100644
+--- a/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
++++ b/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include <cmath>
+ #include <cstdint>
++#include <cstdio>
++#include <cstdlib>
+ #include <hipcub/block/block_radix_sort.hpp>
+ #include <stdexcept>
+ #include <type_traits>
+@@ -230,6 +232,67 @@ __device__ __forceinline__ void QuantizeQ8_1Lane(float v, void* y,
+   }
+ }
+ 
++// FACTHHORIUM: Q8 attention KV cache (FACTHHORIUM_KV_Q8=1, see KvQ8()). A
++// cache row of `kv_width` values holds kv_width int8 codes, then
++// kv_width / 32 half scales, one per 32-value block, with ggml q8_0's
++// arithmetic (d = amax / 127, q = round(x / d), value = half(d) * q). Rows
++// are kv_width * 17 / 16 bytes: 544 for Qwen4's two 256-wide KV heads, a
++// multiple of 16, so code loads stay aligned. F16 rows are unchanged.
++__device__ __forceinline__ std::size_t KvQ8Row(std::size_t kv_width) {
++  return kv_width + kv_width / 16;
++}
++
++/// Quantizes element `col` (col % 32 == lane) of cache row `row`. All 32
++/// lanes of an aligned group call this together, as with QuantizeQ8_1Lane.
++__device__ __forceinline__ void StoreKvQ8Lane(float v, void* cache,
++                                              std::size_t row,
++                                              std::size_t kv_width,
++                                              std::size_t col) {
++  float amax = fabsf(v);
++  amax = fmaxf(amax, XorLane(amax, 16));
++  amax = fmaxf(amax, XorLane(amax, 8));
++  amax = fmaxf(amax, XorLane(amax, 4));
++  amax = fmaxf(amax, XorLane(amax, 2));
++  amax = fmaxf(amax, XorLane(amax, 1));
++  const float d = amax / 127.0f;
++  const std::int8_t q =
++      amax == 0.0f ? 0 : static_cast<std::int8_t>(roundf(v / d));
++  auto* base = static_cast<std::uint8_t*>(cache) + row * KvQ8Row(kv_width);
++  reinterpret_cast<std::int8_t*>(base)[col] = q;
++  if (col % 32 == 0) {
++    reinterpret_cast<__half*>(base + kv_width)[col / 32] = __float2half(d);
++  }
++}
++
++/// Eight values of cache row `row` from column `col` (a multiple of 8) as
++/// eight halves in one uint4, the form every attention reader unpacks.
++template<bool kQ8>
++__device__ __forceinline__ uint4 LoadKv8(const __half* cache, std::size_t row,
++                                         std::size_t kv_width,
++                                         std::size_t col) {
++  if constexpr (!kQ8) {
++    return *reinterpret_cast<const uint4*>(cache + (row * kv_width) + col);
++  } else {
++    const auto* base =
++        reinterpret_cast<const std::uint8_t*>(cache) + row * KvQ8Row(kv_width);
++    const uint2 codes = *reinterpret_cast<const uint2*>(base + col);
++    const float d = __half2float(
++        reinterpret_cast<const __half*>(base + kv_width)[col / 32]);
++    const auto code = [&](std::uint32_t word, std::uint32_t k) {
++      return static_cast<float>(
++                 static_cast<std::int8_t>((word >> (8u * k)) & 0xFFu)) *
++             d;
++    };
++    const auto pack = [](float a, float b) {
++      return __builtin_bit_cast(std::uint32_t, __floats2half2_rn(a, b));
++    };
++    return make_uint4(pack(code(codes.x, 0), code(codes.x, 1)),
++                      pack(code(codes.x, 2), code(codes.x, 3)),
++                      pack(code(codes.y, 0), code(codes.y, 1)),
++                      pack(code(codes.y, 2), code(codes.y, 3)));
++  }
++}
++
+ /// superroc_fp4_k_q8_1_quant for element `i` of contiguous rows (row width
+ /// a multiple of 32): codes in qs[i], one float scale per 32 in ds[i / 32].
+ /// The scale is the block's signed maximum over 127, as in that kernel.
+@@ -322,6 +385,39 @@ __device__ __forceinline__ float RowElement(const void* row, WeightType type,
+                         static_cast<std::size_t>(i / 32) * (fast ? 17 : 18);
+       return RocmFp4ElementDev(fast, blk, i % 32);
+     }
++    // FACTHHORIUM: a Q5_K embedding table read in place (block_q5_K: f16 d,
++    // f16 dmin, 12 B packed 6-bit scales/mins, 32 B qh, 128 B qs per 256
++    // values). Same arithmetic and rounding order as ggml's
++    // dequantize_row_q5_K, so the rows equal the old host-F32 expansion.
++    case WeightType::kQ5_K: {
++      const auto* blk = static_cast<const std::uint8_t*>(row) +
++                        static_cast<std::size_t>(i / 256) * 176;
++      const std::uint32_t e = i % 256;
++      const std::uint32_t chunk = e / 64;   // 64-value chunk: two sub-blocks
++      const std::uint32_t hi = (e % 64) / 32;
++      const std::uint32_t l = e % 32;
++      const std::uint32_t j = 2 * chunk + hi;  // sub-block 0..7
++      const std::uint8_t* sc = blk + 4;
++      std::uint32_t s, m;
++      if (j < 4) {
++        s = sc[j] & 63;
++        m = sc[j + 4] & 63;
++      } else {
++        s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4);
++        m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
++      }
++      const std::uint8_t ql = blk[48 + 32 * chunk + l];
++      const std::uint32_t q = (hi ? (ql >> 4) : (ql & 0xF)) +
++                              (((blk[16 + l] >> j) & 1) ? 16 : 0);
++      const float d = __half2float(*reinterpret_cast<const __half*>(blk));
++      const float dmin =
++          __half2float(*reinterpret_cast<const __half*>(blk + 2));
++      const float d1 = __fmul_rn(d, static_cast<float>(s));
++      const float m1 = __fmul_rn(dmin, static_cast<float>(m));
++      return __fsub_rn(__fmul_rn(d1, static_cast<float>(q)), m1);
++    }
++    default:
++      break;
+   }
+   return 0.0f;
+ }
+@@ -340,6 +436,10 @@ __device__ __forceinline__ std::size_t RowBytes(WeightType type,
+       return static_cast<std::size_t>(k / 32) * 18;
+     case WeightType::kQ4_0_ROCMFP4_FAST:
+       return static_cast<std::size_t>(k / 32) * 17;
++    case WeightType::kQ5_K:  // FACTHHORIUM: in-place Q5_K embedding rows
++      return static_cast<std::size_t>(k / 256) * 176;
++    default:
++      break;
+   }
+   return 0;
+ }
+@@ -3048,7 +3148,7 @@ __global__ void UnpackQGateKernel(const float* qg, std::uint32_t qg_stride,
+ // the add, the second left as a rounded multiply with its sign folded in),
+ // and spelling it out pins this site to the same rounding instead of
+ // leaving the contraction decision to this kernel's surrounding code.
+-template<std::uint32_t kHeadsPerBlock>
++template<std::uint32_t kHeadsPerBlock, bool kQ8 = false>
+ __global__ void PrepareAttentionKernel(
+     const float* __restrict__ packed, std::uint32_t stride,
+     const float* __restrict__ q_gamma, const float* __restrict__ k_gamma,
+@@ -3106,21 +3206,35 @@ __global__ void PrepareAttentionKernel(
+       if (query)
+         gate[std::size_t(t) * width + head * d + tid] =
+             row[head * 2 * d + d + tid];
+-      else
++      else if constexpr (!kQ8)
+         v_cache[std::size_t(*start_pos + t) * kv_width + head * d + tid] =
+             __float2half(v_in != nullptr
+                              ? v_in[std::size_t(t) * kv_width + head * d + tid]
+                              : row[2 * width + kv_width + head * d + tid]);
+     }
++    if constexpr (kQ8) {
++      // FACTHHORIUM: the launcher runs Q8 rows only with d == blockDim, so
++      // every lane holds one value and whole waves quantize together.
++      if (!query) {
++        StoreKvQ8Lane(v_in != nullptr
++                          ? v_in[std::size_t(t) * kv_width + head * d + tid]
++                          : row[2 * width + kv_width + head * d + tid],
++                      v_cache, *start_pos + t, kv_width, head * d + tid);
++      }
++    }
+   }
+   __syncthreads();
+   const std::uint32_t half = rotary / 2;
+   float sine = 0.0f, cosine = 0.0f;
+-  if (tid < half) {
++  // FACTHHORIUM: Q8 rows store each K value from its own lane, so the lanes
++  // of the rotated upper half also need their pair's angle.
++  const std::uint32_t rot_i =
++      (kQ8 && tid >= half && tid < rotary) ? tid - half : tid;
++  if (tid < half || (kQ8 && tid < rotary)) {
+     const float freq = powf(
+-        theta, -2.0f * static_cast<float>(tid) / static_cast<float>(rotary));
+-    sincosf(qwen::vision::RopePosition(rope, *start_pos + t, tid) * freq, &sine,
+-            &cosine);
++        theta, -2.0f * static_cast<float>(rot_i) / static_cast<float>(rotary));
++    sincosf(qwen::vision::RopePosition(rope, *start_pos + t, rot_i) * freq,
++            &sine, &cosine);
+   }
+ #pragma unroll
+   for (std::uint32_t j = 0; j < kHeadsPerBlock; ++j) {
+@@ -3129,6 +3243,22 @@ __global__ void PrepareAttentionKernel(
+     const std::uint32_t h = first + j;
+     const bool query = h < heads;
+     const std::uint32_t head = query ? h : h - heads;
++    if constexpr (kQ8) {
++      if (!query) {
++        float kval;
++        if (tid < half) {
++          const float a = norm[j][tid], b = norm[j][tid + half];
++          kval = __fmaf_rn(a, cosine, -__fmul_rn(b, sine));
++        } else if (tid < rotary) {
++          const float a = norm[j][tid - half], b = norm[j][tid];
++          kval = __fmaf_rn(a, sine, __fmul_rn(b, cosine));
++        } else {
++          kval = norm[j][tid];
++        }
++        StoreKvQ8Lane(kval, k_cache, *start_pos + t, kv_width, head * d + tid);
++        continue;
++      }
++    }
+     if (tid < half) {
+       const float a = norm[j][tid], b = norm[j][tid + half];
+       const float lo = __fmaf_rn(a, cosine, -__fmul_rn(b, sine)),
+@@ -3175,6 +3305,21 @@ __global__ void RopeKernel(float* x, std::uint32_t heads, std::uint32_t d,
+   }
+ }
+ 
++// FACTHHORIUM: Q8 rows (row_dim % 32 == 0) quantize whole waves together.
++__global__ void StoreKvQ8Kernel(const float* src, __half* cache,
++                                std::uint32_t row_dim,
++                                const std::uint32_t* start_pos) {
++  const std::uint32_t t = blockIdx.x;
++  for (std::uint32_t base = 0; base < row_dim; base += blockDim.x) {
++    if (base + (threadIdx.x & ~31u) >= row_dim) {
++      continue;
++    }
++    const std::uint32_t i = base + threadIdx.x;
++    StoreKvQ8Lane(src[static_cast<std::size_t>(t) * row_dim + i], cache,
++                  *start_pos + t, row_dim, i);
++  }
++}
++
+ __global__ void StoreKvKernel(const float* src, __half* cache,
+                               std::uint32_t row_dim,
+                               const std::uint32_t* start_pos) {
+@@ -4285,7 +4430,7 @@ __global__ void CompactSelectionKernel(
+ /// selected blocks are read from the ready-made list instead of being
+ /// compacted from the mask. The tiles are the same 64-block tiles dealt to the
+ /// splits in the same order, so the output is bitwise identical.
+-template<std::uint32_t kGroup>
++template<std::uint32_t kGroup, bool kQ8 = false>
+ __global__ void AttentionKernel(
+     const float* q, const __half* k_cache, const __half* v_cache,
+     const std::uint32_t* mask, std::uint32_t mask_words, float* out,
+@@ -4340,8 +4485,10 @@ __global__ void AttentionKernel(
+   // context row (eight dims per lane); the partials are summed at the end.
+   float acc[kGroup][8] = {};
+   const std::size_t kv_stride = static_cast<std::size_t>(kv_heads) * d;
+-  const __half* k_head = k_cache + kvh * d;
+-  const __half* v_head = v_cache + kvh * d;
++  // FACTHHORIUM: Q8 rows address a head by column within the row.
++  const std::size_t head_col = kQ8 ? static_cast<std::size_t>(kvh) * d : 0;
++  const __half* k_head = kQ8 ? k_cache : k_cache + kvh * d;
++  const __half* v_head = kQ8 ? v_cache : v_cache + kvh * d;
+ 
+   // Rows are read eight contiguous halves per lane, one 16-byte load, so a
+   // wave reads a whole 256-wide row at once. A wave issues the rows of
+@@ -4363,8 +4510,7 @@ __global__ void AttentionKernel(
+ #pragma unroll
+     for (std::uint32_t b = 0; b < kBatch; ++b) {
+       const std::uint32_t j = min(keys[base + b], n_kv - 1);
+-      rows[b] = *reinterpret_cast<const uint4*>(
+-          head + (static_cast<std::size_t>(j) * kv_stride) + (lane * 8));
++      rows[b] = LoadKv8<kQ8>(head, j, kv_stride, head_col + (lane * 8));
+     }
+     return true;
+   };
+@@ -4729,7 +4875,7 @@ __global__ void AttentionMergeKernel(const float* partials, float* out,
+ // Launched with 256 threads: the bound lets the compiler use the full
+ // register file instead of the 1024-thread default, so the per-pair
+ // accumulators stay in registers (no scratch).
+-template<std::uint32_t kRows, std::uint32_t kGroup>
++template<std::uint32_t kRows, std::uint32_t kGroup, bool kQ8 = false>
+ __launch_bounds__(256) __global__
+     void AttentionSharedRowsKernel(const float* q, const __half* k_cache,
+                                    const __half* v_cache, float* out,
+@@ -4752,8 +4898,10 @@ __launch_bounds__(256) __global__
+   const std::uint32_t pos = *start_pos;
+   const std::uint32_t kvh = h0 / (heads / kv_heads);
+   const std::size_t kv_stride = static_cast<std::size_t>(kv_heads) * d;
+-  const __half* k_head = k_cache + kvh * d;
+-  const __half* v_head = v_cache + kvh * d;
++  // FACTHHORIUM: Q8 rows address a head by column within the row.
++  const std::size_t head_col = kQ8 ? static_cast<std::size_t>(kvh) * d : 0;
++  const __half* k_head = kQ8 ? k_cache : k_cache + kvh * d;
++  const __half* v_head = kQ8 ? v_cache : v_cache + kvh * d;
+   const float scale = rsqrtf(static_cast<float>(d));
+   // Batch row r sits at position pos + r, so its causal limit is pos + r + 1.
+   // The largest limit bounds the tiles the block walks and the keys it loads.
+@@ -4802,8 +4950,7 @@ __launch_bounds__(256) __global__
+ #pragma unroll
+     for (std::uint32_t b = 0; b < kBatch; ++b) {
+       const std::uint32_t j = min(tile + base + b, n_kv_max - 1);
+-      rows[b] = *reinterpret_cast<const uint4*>(
+-          head + (static_cast<std::size_t>(j) * kv_stride) + (lane * 8));
++      rows[b] = LoadKv8<kQ8>(head, j, kv_stride, head_col + (lane * 8));
+     }
+     return true;
+   };
+@@ -5541,7 +5688,7 @@ constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
+ #pragma push_macro("__syncthreads")
+ #undef __syncthreads
+ template<std::uint32_t kGqa, std::uint32_t kQueryRows, std::uint32_t kKeys,
+-         bool kPackHeads>
++         bool kPackHeads, bool kQ8 = false>
+ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
+     const float* __restrict__ q, const float* __restrict__ gate,
+     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
+@@ -5851,19 +5998,18 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
+   static_assert(kKRegs * 256 == kKeys * (kHeadDim / 8), "K stages evenly");
+   const std::uint32_t v_key = lane % kKeys;
+   const std::uint32_t v_slice = (tid / kKeys) * (kVRegs * 8);
+-  const auto* v_base =
+-      v_cache + (static_cast<std::size_t>(kv_head) * kHeadDim) + v_slice;
+-  const auto* k_base = k_cache + (static_cast<std::size_t>(kv_head) * kHeadDim);
++  // FACTHHORIUM: LoadKv8 hands Q8 rows over as the same eight halves.
++  const std::size_t v_col =
++      (static_cast<std::size_t>(kv_head) * kHeadDim) + v_slice;
++  const std::size_t k_col = static_cast<std::size_t>(kv_head) * kHeadDim;
+ 
+   const auto load_v = [&](const Tile& tile, uint4* dst) {
+     const std::uint32_t key_position = tile_key(tile, v_key);
+     const bool live = key_position < context_end;
+-    const auto* src =
+-        v_base +
+-        (static_cast<std::size_t>(live ? key_position : 0) * kWmmaKvWidth);
++    const std::size_t row = live ? key_position : 0;
+ #pragma unroll
+     for (std::uint32_t j = 0; j < kVRegs; ++j) {
+-      dst[j] = live ? *reinterpret_cast<const uint4*>(src + (j * 8))
++      dst[j] = live ? LoadKv8<kQ8>(v_cache, row, kWmmaKvWidth, v_col + (j * 8))
+                     : make_uint4(0u, 0u, 0u, 0u);
+     }
+   };
+@@ -5875,12 +6021,9 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
+       const std::uint32_t key_position = tile_key(tile, idx / (kHeadDim / 8));
+       const std::uint32_t d8 = (idx % (kHeadDim / 8)) * 8;
+       const bool live = key_position < context_end;
+-      dst[n] =
+-          live ? *reinterpret_cast<const uint4*>(
+-                     k_base +
+-                     (static_cast<std::size_t>(key_position) * kWmmaKvWidth) +
+-                     d8)
+-               : make_uint4(0u, 0u, 0u, 0u);
++      dst[n] = live ? LoadKv8<kQ8>(k_cache, key_position, kWmmaKvWidth,
++                                   k_col + d8)
++                    : make_uint4(0u, 0u, 0u, 0u);
+     }
+   };
+ 
+@@ -10606,20 +10749,25 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
+       stride < static_cast<std::size_t>(2) * (heads + kv_heads) * d) {
+     return false;
+   }
++  // FACTHHORIUM: Q8 rows need one lane per head value (see the kernel).
++  if (KvQ8() && d != kThreads)
++    return false;
+   if (n_tokens == 0)
+     return true;
++  const auto launch = [&](auto kernel, dim3 grid) {
++    hipLaunchKernelGGL(kernel, grid, dim3(kThreads), 0, stream, packed, stride,
++                       q_gamma, k_gamma, q, gate, k_cache, v_cache, heads,
++                       kv_heads, d, rotary_dim, start_pos, theta, eps, rope,
++                       nullptr, nullptr);
++  };
+   if (!prefill && n_tokens < 32) {
+-    hipLaunchKernelGGL((PrepareAttentionKernel<1>),
+-                       dim3(n_tokens, heads + kv_heads), dim3(kThreads), 0,
+-                       stream, packed, stride, q_gamma, k_gamma, q, gate,
+-                       k_cache, v_cache, heads, kv_heads, d, rotary_dim,
+-                       start_pos, theta, eps, rope);
++    const dim3 grid(n_tokens, heads + kv_heads);
++    KvQ8() ? launch(PrepareAttentionKernel<1, true>, grid)
++           : launch(PrepareAttentionKernel<1>, grid);
+   } else {
+-    hipLaunchKernelGGL((PrepareAttentionKernel<4>),
+-                       dim3(n_tokens, (heads + kv_heads + 3) / 4),
+-                       dim3(kThreads), 0, stream, packed, stride, q_gamma,
+-                       k_gamma, q, gate, k_cache, v_cache, heads, kv_heads, d,
+-                       rotary_dim, start_pos, theta, eps, rope);
++    const dim3 grid(n_tokens, (heads + kv_heads + 3) / 4);
++    KvQ8() ? launch(PrepareAttentionKernel<4, true>, grid)
++           : launch(PrepareAttentionKernel<4>, grid);
+   }
+   return true;
+ }
+@@ -10636,13 +10784,18 @@ bool PrepareAttentionSplit(
+       qg_stride < static_cast<std::size_t>(2) * heads * d) {
+     return false;
+   }
++  if (KvQ8() && d != kThreads)
++    return false;
+   if (n_tokens == 0)
+     return true;
+-  hipLaunchKernelGGL((PrepareAttentionKernel<1>),
+-                     dim3(n_tokens, heads + kv_heads), dim3(kThreads), 0,
+-                     stream, qg, qg_stride, q_gamma, k_gamma, q, gate, k_cache,
+-                     v_cache, heads, kv_heads, d, rotary_dim, start_pos, theta,
+-                     eps, rope, k_in, v_in);
++  const auto launch = [&](auto kernel) {
++    hipLaunchKernelGGL(kernel, dim3(n_tokens, heads + kv_heads),
++                       dim3(kThreads), 0, stream, qg, qg_stride, q_gamma,
++                       k_gamma, q, gate, k_cache, v_cache, heads, kv_heads, d,
++                       rotary_dim, start_pos, theta, eps, rope, k_in, v_in);
++  };
++  KvQ8() ? launch(PrepareAttentionKernel<1, true>)
++         : launch(PrepareAttentionKernel<1>);
+   return true;
+ }
+ 
+@@ -10657,10 +10810,16 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
+ void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
+              std::uint32_t row_dim, const std::uint32_t* start_pos,
+              hipStream_t stream) {
++  if (KvQ8()) {  // FACTHHORIUM: row_dim is a multiple of 32 (AttentionKvDim)
++    hipLaunchKernelGGL(StoreKvQ8Kernel, dim3(n_tokens), dim3(kThreads), 0,
++                       stream, src, cache, row_dim, start_pos);
++    return;
++  }
+   hipLaunchKernelGGL(StoreKvKernel, dim3(n_tokens), dim3(kThreads), 0, stream,
+                      src, cache, row_dim, start_pos);
+ }
+ 
++
+ void StoreRows(const float* src, float* dst, std::uint32_t n_tokens,
+                std::uint32_t row_dim, const std::uint32_t* start_pos,
+                std::uint32_t capacity, hipStream_t stream) {
+@@ -10765,27 +10924,35 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
+                          dim3(kThreads), 0, stream, q, k_cache, v_cache, out,
+                          partials, start_pos, heads, kv_heads, d);
+     };
++    const bool q8 = KvQ8();
+     switch (n_tokens) {
+       case 2:
+-        launch_shared(AttentionSharedRowsKernel<2, 4>);
++        q8 ? launch_shared(AttentionSharedRowsKernel<2, 4, true>)
++           : launch_shared(AttentionSharedRowsKernel<2, 4>);
+         break;
+       case 3:
+-        launch_shared(AttentionSharedRowsKernel<3, 2>);
++        q8 ? launch_shared(AttentionSharedRowsKernel<3, 2, true>)
++           : launch_shared(AttentionSharedRowsKernel<3, 2>);
+         break;
+       case 4:
+-        launch_shared(AttentionSharedRowsKernel<4, 2>);
++        q8 ? launch_shared(AttentionSharedRowsKernel<4, 2, true>)
++           : launch_shared(AttentionSharedRowsKernel<4, 2>);
+         break;
+       case 5:
+-        launch_shared(AttentionSharedRowsKernel<5, 1>);
++        q8 ? launch_shared(AttentionSharedRowsKernel<5, 1, true>)
++           : launch_shared(AttentionSharedRowsKernel<5, 1>);
+         break;
+       case 6:
+-        launch_shared(AttentionSharedRowsKernel<6, 1>);
++        q8 ? launch_shared(AttentionSharedRowsKernel<6, 1, true>)
++           : launch_shared(AttentionSharedRowsKernel<6, 1>);
+         break;
+       case 7:
+-        launch_shared(AttentionSharedRowsKernel<7, 1>);
++        q8 ? launch_shared(AttentionSharedRowsKernel<7, 1, true>)
++           : launch_shared(AttentionSharedRowsKernel<7, 1>);
+         break;
+       default:
+-        launch_shared(AttentionSharedRowsKernel<8, 1>);
++        q8 ? launch_shared(AttentionSharedRowsKernel<8, 1, true>)
++           : launch_shared(AttentionSharedRowsKernel<8, 1>);
+         break;
+     }
+     if (z > 1) {
+@@ -10807,9 +10974,9 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
+                        counts, list_capacity);
+   };
+   if (n_tokens <= 2) {
+-    launch(AttentionKernel<2>, 2);
++    KvQ8() ? launch(AttentionKernel<2, true>, 2) : launch(AttentionKernel<2>, 2);
+   } else {
+-    launch(AttentionKernel<4>, 4);
++    KvQ8() ? launch(AttentionKernel<4, true>, 4) : launch(AttentionKernel<4>, 4);
+   }
+   if (z > 1) {
+     hipLaunchKernelGGL(AttentionMergeKernel, dim3(heads, n_tokens),
+@@ -10852,6 +11019,14 @@ bool WmmaCausalAttention(const float* q, const float* gate,
+       const dim3 grid(
+           (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
+           kWmmaKvHeads);
++      if (KvQ8()) {  // FACTHHORIUM
++        hipLaunchKernelGGL(
++            (WmmaCausalAttentionKernel<kGqa, kPackedQueries, kWmmaKeys, true,
++                                       true>),
++            grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
++            mask_words, out, start_pos, n_tokens, first_group);
++        return;
++      }
+       hipLaunchKernelGGL(
+           (WmmaCausalAttentionKernel<kGqa, kPackedQueries, kWmmaKeys, true>),
+           grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+@@ -10863,6 +11038,14 @@ bool WmmaCausalAttention(const float* q, const float* gate,
+     const dim3 grid(
+         (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
+         kWmmaKvHeads * (kGqa / kWmmaHeads));
++    if (KvQ8()) {  // FACTHHORIUM
++      hipLaunchKernelGGL(
++          (WmmaCausalAttentionKernel<kGqa, kWmmaQueryRows, kWmmaKeys, false,
++                                     true>),
++          grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
++          mask_words, out, start_pos, n_tokens, first_group);
++      return;
++    }
+     hipLaunchKernelGGL(
+         (WmmaCausalAttentionKernel<kGqa, kWmmaQueryRows, kWmmaKeys, false>),
+         grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/kernels.hpp b/src/models/qwen38_flash_next/kernels/rocm/kernels.hpp
+index 1a85b21..d2e9322 100644
+--- a/src/models/qwen38_flash_next/kernels/rocm/kernels.hpp
++++ b/src/models/qwen38_flash_next/kernels/rocm/kernels.hpp
+@@ -7,6 +7,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ 
++#include "src/models/qwen38_flash_next/kv_format.hpp"
+ #include "src/core/sampling.hpp"
+ #include "src/models/qwen/vision/rope.hpp"
+ // the FP4->F16 prefill launcher declarations moved to core.
+@@ -589,6 +590,9 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
+           const std::uint32_t* start_pos, float theta, hipStream_t stream,
+           const qwen::vision::DeviceRope* rope = nullptr);
+ 
++// FACTHHORIUM: KV cache writers and readers below follow KvQ8() and size rows
++// with KvRowBytes() (kv_format.hpp); cache pointers keep the __half type.
++
+ /// Stores f32 rows into the f16 cache at positions start_pos + t:
+ /// cache[(start_pos + t)][row_dim].
+ void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp
+index 4b9faab..02b7d9c 100644
+--- a/src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp
++++ b/src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp
+@@ -278,6 +278,7 @@ static constexpr __device__ vec_dot_q_hip_t get_vec_dot_q_hip(ggml_type type) {
+         case GGML_TYPE_Q4_K:    return vec_dot_q4_K_q8_1;
+         case GGML_TYPE_Q5_K:    return vec_dot_q5_K_q8_1;
+         case GGML_TYPE_Q6_K:    return vec_dot_q6_K_q8_1;
++        case GGML_TYPE_IQ4_XS:  return vec_dot_iq4_xs_q8_1;  // FACTHHORIUM
+         default:                return nullptr;
+     }
+ }
+@@ -289,6 +290,7 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
+         case GGML_TYPE_Q4_K:    return VDR_Q4_K_Q8_1_MMVQ;
+         case GGML_TYPE_Q5_K:    return VDR_Q5_K_Q8_1_MMVQ;
+         case GGML_TYPE_Q6_K:    return VDR_Q6_K_Q8_1_MMVQ;
++        case GGML_TYPE_IQ4_XS:  return VDR_IQ4_XS_Q8_1_MMVQ;  // FACTHHORIUM
+         default:                return 1;
+     }
+ }
+@@ -956,6 +958,11 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
+             launch_moe<GGML_TYPE_Q6_K>(weights, input, ids, output, k, rows, tokens,
+                                           experts_used, input_stride, stream);
+             break;
++        // FACTHHORIUM: UD-IQ4_XS routed gate/up (upstream vec_dot_iq4_xs_q8_1).
++        case GGML_TYPE_IQ4_XS:
++            launch_moe<GGML_TYPE_IQ4_XS>(weights, input, ids, output, k, rows, tokens,
++                                            experts_used, input_stride, stream);
++            break;
+         default: GGML_ABORT("unsupported vector weight format");
+     }
+ }
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h
+index 6e8d631..76c42d2 100644
+--- a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h
++++ b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h
+@@ -123,4 +123,10 @@ int qfn_mmq_q6_K_moe_raw(
+     int M, int K, int n_tokens, int n_experts, int n_expert_used,
+     hipStream_t stream);
+ 
++// FACTHHORIUM: UD-IQ4_XS routed experts (gate/up) on wide batches.
++int qfn_mmq_iq4_xs_moe_raw(
++    const void * W, const float * X_f32, const int32_t * ids, float * out,
++    int M, int K, int n_tokens, int n_experts, int n_expert_used,
++    hipStream_t stream);
++
+ }
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.hip.cpp
+index 80ff92e..c2ebe03 100644
+--- a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.hip.cpp
++++ b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.hip.cpp
+@@ -392,9 +392,10 @@ static int moe_vector_projection(int weight_type, const void* W,
+                                  const void* X_q8 = nullptr) {
+   constexpr const char* tag = "qfn_mmq_moe_vec";
+   const auto type = static_cast<ggml_type>(weight_type);
++  // FACTHHORIUM: IQ4_XS takes the plain (ungated) vector route.
+   if (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
+       type != GGML_TYPE_Q5_1 && type != GGML_TYPE_Q8_0 &&
+-      type != GGML_TYPE_Q6_K) {
++      type != GGML_TYPE_Q6_K && type != GGML_TYPE_IQ4_XS) {
+     fprintf(stderr, "%s: unsupported weight type %d\n", tag, weight_type);
+     return -1;
+   }
+@@ -622,6 +623,16 @@ extern "C" int qfn_mmq_q6_K_moe_raw(
+                                             nullptr, nullptr);
+ }
+ 
++// FACTHHORIUM: UD-IQ4_XS routed gate/up on wide batches (upstream mmq tiles).
++extern "C" int qfn_mmq_iq4_xs_moe_raw(
++        const void * W, const float * X, const int32_t * ids, float * out,
++        int M, int K, int n_tokens, int n_experts, int n_expert_used,
++        hipStream_t stream) {
++    return qfn_mmq_moe_impl<GGML_TYPE_IQ4_XS>("qfn_mmq_iq4_xs_moe_raw", W, X, ids, out, M, K,
++                                              n_tokens, n_experts, n_expert_used, stream,
++                                              nullptr, nullptr);
++}
++
+ extern "C" int qfn_mmq_q4_K_moe_pair_unique(
+     const void * W_a, const void * W_b, const float * X, const int32_t * ids,
+     float * out_a, float * out_b, int M, int K, int n_tokens, int n_experts,
+@@ -961,4 +972,6 @@ template void mul_mat_q_case<GGML_TYPE_Q5_K>(
+     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
+ template void mul_mat_q_case<GGML_TYPE_Q6_K>(
+     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
++template void mul_mat_q_case<GGML_TYPE_IQ4_XS>(  // FACTHHORIUM
++    ggml_backend_hip_context&, const mmq_args&, hipStream_t);
+ } // namespace qfn_mmq
+diff --git a/src/models/qwen38_flash_next/kv_format.hpp b/src/models/qwen38_flash_next/kv_format.hpp
+new file mode 100644
+index 0000000..ab7c6dd
+--- /dev/null
++++ b/src/models/qwen38_flash_next/kv_format.hpp
+@@ -0,0 +1,34 @@
++#pragma once
++
++// FACTHHORIUM: the attention KV cache row format of this process.
++// FACTHHORIUM_KV_Q8=1 stores a row of kv_width values as kv_width int8 codes
++// followed by kv_width / 32 half scales (ggml q8_0 arithmetic); otherwise rows
++// are kv_width halves, as in upstream Super ROC. The kernels (kernels.hip.cpp),
++// the session allocations and snapshots (executor.cpp) and the component
++// cache layout (continuation_layout.cpp) all size rows with KvRowBytes.
++
++#include <cstddef>
++#include <cstdio>
++#include <cstdlib>
++
++namespace superroc::models::qwen38_flash_next {
++
++/// Whether KV rows are Q8 (FACTHHORIUM_KV_Q8=1). Read once per process.
++inline bool KvQ8() {
++  static const bool on = [] {
++    const char* env = std::getenv("FACTHHORIUM_KV_Q8");
++    const bool set = env != nullptr && env[0] == '1' && env[1] == '\0';
++    std::fprintf(stderr, "FACTHHORIUM_KV_Q8 %d (attention KV cache rows %s)\n",
++                 set ? 1 : 0,
++                 set ? "Q8: int8 codes + a half scale per 32" : "F16");
++    return set;
++  }();
++  return on;
++}
++
++/// Bytes of one cache row of `kv_width` values (a multiple of 32).
++inline std::size_t KvRowBytes(std::size_t kv_width) {
++  return KvQ8() ? kv_width + (kv_width / 16) : kv_width * 2;
++}
++
++}  // namespace superroc::models::qwen38_flash_next
+diff --git a/src/models/qwen38_flash_next/weights.cpp b/src/models/qwen38_flash_next/weights.cpp
+index be53f2d..dc61f1a 100644
+--- a/src/models/qwen38_flash_next/weights.cpp
++++ b/src/models/qwen38_flash_next/weights.cpp
+@@ -40,6 +40,10 @@ struct Format {
+       return {256, 176};
+     case GgmlType::kQ6_K:
+       return {256, 210};
++    // FACTHHORIUM: Unsloth UD-IQ4_XS routed gate/up experts (ggml block_iq4_xs:
++    // f16 d, u16 scales_h, 4 B scales_l, 128 B qs per 256 values).
++    case GgmlType::kIQ4_XS:
++      return {256, 136};
+     // FLASHNEXT: the ROCmFP4 pair carried by the STRIX_LEAN quantizer --
+     // dual per-16-weight UE4M3 scales (18 B) and the single-scale fast form
+     // (17 B, deliberately unaligned), both 32 values per block.
+@@ -184,12 +188,15 @@ struct Binder {
+     HcMixer m;
+     const std::uint64_t hc_dim = c.HcDim();
+     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
++    // FACTHHORIUM: the UD-IQ4_XS file's in-file MTP block (blk.40) stores its
++    // mixers as Q5_K; the device upload requantizes them to Q8_0 / F32.
+     const auto down_types = {
+         GgmlType::kQ8_0, GgmlType::kBF16,         GgmlType::kF16,
+-        GgmlType::kF32,  GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
++        GgmlType::kF32,  GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST,
++        GgmlType::kQ5_K};
+     const auto inject_types = {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16,
+                                GgmlType::kQ4_0_ROCMFP4,
+-                               GgmlType::kQ4_0_ROCMFP4_FAST};
++                               GgmlType::kQ4_0_ROCMFP4_FAST, GgmlType::kQ5_K};
+     if (with_inject) {
+       // Qwen4 GGUFs merge the down and inject rows of one mixer.
+       Pair(prefix + "_down_inject.weight", prefix + "_down.weight",
+@@ -199,10 +206,13 @@ struct Binder {
+       m.down =
+           Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, down_types);
+     }
++    // FACTHHORIUM: UD-IQ4_XS stores hc_*_up as Q6_K; the mixer's generic
++    // Dense leg runs it (vendored Q6_K mmvq narrow, mmq wide).
+     m.up =
+         Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
+             {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32,
+-             GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
++             GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kQ4_0_ROCMFP4,
++             GgmlType::kQ4_0_ROCMFP4_FAST});
+     return m;
+   }
+ 
+@@ -223,6 +233,7 @@ struct Binder {
+                           GgmlType::kQ6_K,
+                           GgmlType::kQ5_1,
+                           GgmlType::kQ8_0,
++                          GgmlType::kIQ4_XS,  // FACTHHORIUM: UD-IQ4_XS
+                           GgmlType::kQ4_0_ROCMFP4,
+                           GgmlType::kQ4_0_ROCMFP4_FAST};
+ 

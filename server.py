@@ -1,4 +1,5 @@
-"""Start Loom and open the llama-swap upstream port once the model is ready."""
+"""Start the engine (Loom for Inkling 2 Mini, Super ROC for Qwen4) and open the llama-swap upstream port once the
+model is ready."""
 import asyncio
 import contextlib
 import ctypes
@@ -22,6 +23,8 @@ ROOT = Path(__file__).resolve().parent
 MODEL_CARD = ROOT / "facthhorium.json"
 
 # Settings, read from the environment (see README, "Settings"):
+#   FACTHHORIUM_MODEL        inkling (default: Inkling 2 Mini on Loom) or qwen4 (Qwen4-35B-A3B on Super ROC; its
+#                            settings are in superroc.py and the README, "Qwen4 on Super ROC").
 #   FACTHHORIUM_PRESET       target weights, KV cache and drafter: km-q8 (default) or xs-q8 with the DFlash2
 #                            drafter; km-q8-dspark, xs-q8-dspark, xl-q8, km-f16, xl-f16 or xs-f16 with DSpark.
 #                            km, xl and xs are accepted for km-q8, xl-q8 and xs-q8.
@@ -204,14 +207,26 @@ def card_run_tags(card, settings):
     return weights, drafter, note
 
 
+BACKEND = os.environ.get("FACTHHORIUM_MODEL", "inkling").strip().lower() or "inkling"
+if BACKEND not in ("inkling", "qwen4"):
+    raise SystemExit(f"FACTHHORIUM_MODEL={BACKEND!r} must be inkling or qwen4")
+QWEN4 = BACKEND == "qwen4"
+ENGINE = "superroc" if QWEN4 else "loom"
 CARD = json.loads(MODEL_CARD.read_text(encoding="utf-8"))
-# The served model name: the card's id unless the launcher sets another (llama-swap routes on it).
-MODEL_ID = os.environ.get("RATI0_LOOM_MODEL_ID") or CARD["model"]["id"]
-SETTINGS = read_settings(CARD, os.environ)
-LORA = lora_plan(CARD, SETTINGS, os.environ)
-# The weights' real path, so llama_log.rs names the model the way it names a
-# llama.cpp run: its `-m` stem, read from the card (Inkling-2-Mini-UD-Q4_K_M).
-WEIGHTS, DRAFTER, SETTINGS_NOTE = card_run_tags(CARD, SETTINGS)
+if QWEN4:
+    import superroc
+    MODEL_ID = os.environ.get("RATI0_LOOM_MODEL_ID") or superroc.MODEL_ID
+    SETTINGS = superroc.read_settings(os.environ)
+    LORA = None
+    WEIGHTS, DRAFTER, SETTINGS_NOTE = superroc.run_tags(SETTINGS)
+else:
+    # The served model name: the card's id unless the launcher sets another (llama-swap routes on it).
+    MODEL_ID = os.environ.get("RATI0_LOOM_MODEL_ID") or CARD["model"]["id"]
+    SETTINGS = read_settings(CARD, os.environ)
+    LORA = lora_plan(CARD, SETTINGS, os.environ)
+    # The weights' real path, so llama_log.rs names the model the way it names a
+    # llama.cpp run: its `-m` stem, read from the card (Inkling-2-Mini-UD-Q4_K_M).
+    WEIGHTS, DRAFTER, SETTINGS_NOTE = card_run_tags(CARD, SETTINGS)
 
 # rati0's decode-speed card reads llama-server.log. Loom does not write it, so
 # the relay appends one request's timing there per completion, in llama.cpp's
@@ -224,6 +239,8 @@ LOG_PATH = str(LOG_DIR / "llama-server.log")
 # llama-swap only saw a bare "upstream disconnection". This file records why:
 # capacity/context errors, "terminated", and other fatal messages.
 LOOM_LOG_PATH = str(LOG_DIR / "facthhorium-loom-serve.log")
+# Super ROC's output (the Qwen4 backend) goes here.
+SUPERROC_LOG_PATH = str(LOG_DIR / "facthhorium-superroc.log")
 
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -276,7 +293,7 @@ def mark_run_start():
     iso = datetime.now().astimezone().isoformat(timespec="seconds")
     header = (
         f"\n===== {iso}  start: -m {WEIGHTS} -c {SETTINGS['context']} =====\n"
-        f"===== engine=facthhorium@loom drafter={DRAFTER} · note: {SETTINGS_NOTE} =====\n"
+        f"===== engine=facthhorium@{ENGINE} drafter={DRAFTER} · note: {SETTINGS_NOTE} =====\n"
     )
     with contextlib.suppress(OSError):
         with open(LOG_PATH, "a", encoding="utf-8") as handle:
@@ -349,6 +366,14 @@ def log_upstream_error(status, body):
     except (ValueError, UnicodeError):
         pass
     log_relay(f"upstream chat HTTP {status}; reason={reason}; code={code}")
+
+
+async def open_upstream(path):
+    """Connect to the engine: Loom's unix socket, or Super ROC's loopback port given as tcp:HOST:PORT."""
+    if path.startswith("tcp:"):
+        host, port = path[4:].rsplit(":", 1)
+        return await asyncio.open_connection(host, int(port))
+    return await asyncio.open_unix_connection(path)
 
 
 async def close_writer(writer):
@@ -693,12 +718,25 @@ def capped_request(header, body, cap):
     return header, body
 
 
-def overflow_response():
+LOOM_OVERFLOW = ("the conversation and its reply do not fit the engine's memory budget "
+                 "(Loom: retained state leaves insufficient completion capacity)")
+# Super ROC refuses a prompt that fills its context with HTTP 400, code context_length_exceeded ("prompt has N
+# tokens but the context is C"), words that Pi's overflow patterns do not all catch; the relay sends it on in
+# llama.cpp's words. Super ROC caps max_tokens to the room left by itself, so there is no reply-size retry.
+ENGINE_OVERFLOW = re.compile(rb'"context_length_exceeded"')
+
+
+def engine_overflow_detail(error):
+    with contextlib.suppress(ValueError, UnicodeError, AttributeError, TypeError):
+        return "Super ROC: " + json.loads(error)["error"]["message"]
+    return "Super ROC: the prompt fills the context"
+
+
+def overflow_response(detail=LOOM_OVERFLOW):
     """A context refusal in llama.cpp's words, which clients such as Pi answer by compacting the history."""
     body = json.dumps({"error": {
         "code": 400, "type": "exceed_context_size_error",
-        "message": "the request exceeds the available context size: the conversation and its reply do not fit "
-                   "the engine's memory budget (Loom: retained state leaves insufficient completion capacity)"}}).encode()
+        "message": f"the request exceeds the available context size: {detail}"}}).encode()
     return (b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "
             + str(len(body)).encode() + b"\r\n\r\n"), body
 
@@ -835,6 +873,12 @@ async def slot_action(path, slot, action, body):
         request = None
     if not isinstance(request, dict):
         return slot_error(400, "Bad Request", "invalid_request_error", "the body must be a JSON object")
+    if QWEN4:
+        # Super ROC keeps the conversation in GPU memory and can neither write it out nor return its weights
+        # while keeping it, so a caller such as rati0's model_yield unloads the model instead; the next
+        # request reads the conversation again (about 85 s per 100K tokens).
+        return slot_error(501, "Not Implemented", "not_supported_error",
+                          "the Qwen4 backend (Super ROC) cannot save, park or restore a conversation; unload it")
     filename = request.get("filename")
     started = time.monotonic()
     elapsed = lambda: round((time.monotonic() - started) * 1000, 1)
@@ -902,10 +946,15 @@ async def relay(path, client_reader, client_writer):
         fields = {key.lower(): value.strip() for line in lines[1:] if b":" in line
                   for key, value in [line.split(b":", 1)]}
         is_chat = lines[0].split(b" ")[:2] == [b"POST", b"/v1/chat/completions"]
+        if QWEN4 and lines[0].endswith(b" HTTP/1.1"):
+            # Super ROC streams HTTP/1.1 responses chunked; asked in HTTP/1.0 it sends the close-delimited SSE
+            # that the timing, keepalive and framing code below reads (Loom's framing).
+            lines[0] = lines[0][:-len(b"HTTP/1.1")] + b"HTTP/1.0"
+            header = b"\r\n".join(lines)
         if b"transfer-encoding" in fields:
             # Preserve the original streaming upload path; no replay.
             side = "upstream connection"
-            reader, upstream = await asyncio.open_unix_connection(path)
+            reader, upstream = await open_upstream(path)
             upstream.write(header)
             async def upload():
                 while piece := await client_reader.read(65536):
@@ -943,7 +992,7 @@ async def relay(path, client_reader, client_writer):
         for attempt in range(1, attempts + 1):
             try:
                 side = "upstream request"
-                reader, upstream = await asyncio.open_unix_connection(path)
+                reader, upstream = await open_upstream(path)
                 upstream.writelines((header, body))
                 await upstream.drain()
                 response = await reader.readuntil(b"\r\n\r\n")
@@ -959,13 +1008,19 @@ async def relay(path, client_reader, client_writer):
             side = "upstream read"
             error = await read_error_body(reader, response)
             fitted = fitted_request(header, body, error)
-            if fitted is None:
+            if fitted is None and ENGINE_OVERFLOW.search(error):
+                log_relay(f"context refusal sent in llama.cpp's words ({engine_overflow_detail(error)})")
+                await close_writer(upstream)
+                upstream = None
+                response, error = overflow_response(engine_overflow_detail(error))
+                reader = BufferedReader(error, ClosedReader())
+            elif fitted is None:
                 reader = BufferedReader(error, reader)
             else:
                 await close_writer(upstream)
                 upstream = None
                 side = "upstream request"
-                reader, upstream = await asyncio.open_unix_connection(path)
+                reader, upstream = await open_upstream(path)
                 upstream.writelines(fitted)
                 await upstream.drain()
                 response = await reader.readuntil(b"\r\n\r\n")
@@ -988,7 +1043,7 @@ async def relay(path, client_reader, client_writer):
                 await close_writer(upstream)
                 upstream = None
                 side = "upstream request"
-                reader, upstream = await asyncio.open_unix_connection(path)
+                reader, upstream = await open_upstream(path)
                 upstream.writelines(capped)
                 await upstream.drain()
                 response = await reader.readuntil(b"\r\n\r\n")
@@ -1182,9 +1237,29 @@ async def serve(port, path):
                 await exited
 
 
+async def serve_superroc(port):
+    """Qwen4: start Super ROC in its container, then relay to its loopback port."""
+    process = None
+    try:
+        process, engine_port = await superroc.start(SETTINGS, MODEL_ID, SUPERROC_LOG_PATH, os.environ)
+        await asyncio.to_thread(mark_run_start)
+        path = f"tcp:127.0.0.1:{engine_port}"
+        server = await asyncio.start_server(lambda r, w: relay(path, r, w), "127.0.0.1", port)
+        async with server:
+            code = await asyncio.shield(asyncio.ensure_future(process.wait()))
+        if code:
+            raise RuntimeError(f"Facthhorium (Super ROC) exited with status {code}; see {SUPERROC_LOG_PATH}")
+    finally:
+        if process is not None:
+            await superroc.stop(process, os.environ)
+        else:
+            await asyncio.to_thread(superroc.remove_container, os.environ)
+
+
 async def main(port):
     with tempfile.TemporaryDirectory(prefix="rati0-loom-") as directory:
-        task = asyncio.create_task(serve(port, str(Path(directory) / "api.sock")))
+        engine = serve_superroc(port) if QWEN4 else serve(port, str(Path(directory) / "api.sock"))
+        task = asyncio.create_task(engine)
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
         with contextlib.suppress(asyncio.CancelledError):
             await task
@@ -1194,7 +1269,8 @@ if __name__ == "__main__":
     if sys.argv[1] == "--exec-loom":
         exec_loom(sys.argv[2])
     else:
-        print(f"facthhorium: {SETTINGS_NOTE}, context {SETTINGS['context']}, draft depth {SETTINGS['draft_depth']}",
+        print(f"facthhorium: {MODEL_ID}, {SETTINGS_NOTE}, context {SETTINGS['context']}, "
+              f"draft depth {SETTINGS['draft_depth']}",
               file=sys.stderr, flush=True)
         if LORA:
             prepare_lora(CARD, LORA)

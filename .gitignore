@@ -6,3 +6,4 @@ __pycache__/
 /parameter/*.json
 /parameter/*.partial
 /facthhorium-lora-*.json
+/build/

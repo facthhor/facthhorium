@@ -1,0 +1,7 @@
+# Build image for the Facthhorium fork of Super ROC (ROCm 7.2.4, gfx1151). superroc/build.sh mounts the source at /src.
+FROM docker.io/rocm/dev-ubuntu-24.04:7.2.4
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      cmake ninja-build git ccache pkg-config python3 \
+      hip-dev hipblas-dev hipblaslt-dev rocblas-dev hipcub-dev rocprim-dev rocwmma-dev \
+      libcurl4-openssl-dev libicu-dev libpng-dev libjpeg-turbo8-dev libwebp-dev libssl-dev zlib1g-dev libomp-dev \
+    && rm -rf /var/lib/apt/lists/*

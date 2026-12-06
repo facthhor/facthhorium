@@ -1,0 +1,186 @@
+"""The Qwen4 backend's relay and launch settings (FACTHHORIUM_MODEL=qwen4), against a fake Super ROC on a loopback
+port: no GPU, no container. Run: python3 tests/superroc_relay_check.py"""
+import asyncio
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LOGS = tempfile.mkdtemp()
+os.environ["FACTHHORIUM_LOG_DIR"] = LOGS
+os.environ["FACTHHORIUM_MODEL"] = "qwen4"
+for name in ("FACTHHORIUM_PRESET", "FACTHHORIUM_LORA", "FACTHHORIUM_CONTEXT", "FACTHHORIUM_KV"):
+    os.environ.pop(name, None)
+sys.path.insert(0, str(ROOT))
+import server  # noqa: E402
+import superroc  # noqa: E402
+
+FAILURES = []
+
+
+def check(name, got, want):
+    ok = got == want
+    print(("ok  " if ok else "FAIL"), name, "" if ok else f"got {got!r}, want {want!r}")
+    if not ok:
+        FAILURES.append(name)
+
+
+def sse(events):
+    return b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events) + b"data: [DONE]\n\n"
+
+
+STREAM = sse([
+    {"choices": [{"delta": {"role": "assistant"}, "index": 0}]},
+    {"choices": [{"delta": {"reasoning_content": "Adding."}, "index": 0}]},
+    {"choices": [{"delta": {"content": "42"}, "index": 0}]},
+    {"choices": [{"delta": {}, "finish_reason": "stop", "index": 0}]},
+    {"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 9,
+                              "prompt_tokens_details": {"cached_tokens": 1000}}},
+])
+OVERFLOW = json.dumps({"error": {"message": "prompt has 230000 tokens but the context is 225280; increase --context "
+                                 "or shorten the conversation", "type": "invalid_request_error",
+                                 "code": "context_length_exceeded"}}).encode()
+INVALID = json.dumps({"error": {"message": "bad image", "type": "invalid_request_error",
+                                "code": "invalid_prompt"}}).encode()
+
+
+class FakeSuperRoc:
+    def __init__(self):
+        self.requests = []
+        self.reply = None
+
+    async def handle(self, reader, writer):
+        header = await reader.readuntil(b"\r\n\r\n")
+        sizes = [l for l in header.split(b"\r\n") if l.lower().startswith(b"content-length:")]
+        body = await reader.readexactly(int(sizes[0].split(b":")[1])) if sizes else b""
+        self.requests.append((header.split(b"\r\n", 1)[0], body))
+        writer.write(self.reply)
+        await writer.drain()
+        writer.close()
+
+
+def response(status, body, content_type=b"application/json", length=True):
+    head = b"HTTP/1.1 %d X\r\nContent-Type: %s\r\n" % (status, content_type)
+    if length:
+        head += b"Content-Length: %d\r\n" % len(body)
+    return head + b"Connection: close\r\n\r\n" + body
+
+
+async def ask(port, method, route, payload=None):
+    body = json.dumps(payload).encode() if payload is not None else b""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(f"{method} {route} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                 f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    await writer.drain()
+    answer = await reader.read()
+    writer.close()
+    head, _, rest = answer.partition(b"\r\n\r\n")
+    return int(head.split(b" ", 2)[1]), rest
+
+
+async def relay_checks():
+    fake = FakeSuperRoc()
+    engine = await asyncio.start_server(fake.handle, "127.0.0.1", 0)
+    path = f"tcp:127.0.0.1:{engine.sockets[0].getsockname()[1]}"
+    front = await asyncio.start_server(lambda r, w: server.relay(path, r, w), "127.0.0.1", 0)
+    port = front.sockets[0].getsockname()[1]
+    chat = {"model": "qwen4-35b-a3b", "stream": True, "messages": [{"role": "user", "content": "17+25?"}]}
+
+    server.mark_run_start()
+    fake.reply = response(200, STREAM, b"text/event-stream", length=False)
+    status, body = await ask(port, "POST", "/v1/chat/completions", chat)
+    check("stream: 200", status, 200)
+    check("stream: asked in HTTP/1.0 (close-delimited SSE)", fake.requests[-1][0].endswith(b"HTTP/1.0"), True)
+    check("stream: every event reaches the client", body.replace(b": keepalive\n\n", b""), STREAM)
+    log = Path(LOGS, "llama-server.log").read_text(encoding="utf-8")
+    check("stream: run header names Super ROC", "engine=facthhorium@superroc drafter=mtp-d2" in log, True)
+    check("stream: speed line counts only the uncached prompt", "/ 200 tokens (prompt)" in log, True)
+    check("stream: context after the reply", "n_tokens = 1209" in log, True)
+
+    fake.reply = response(400, OVERFLOW)
+    status, body = await ask(port, "POST", "/v1/chat/completions", dict(chat, stream=False))
+    error = json.loads(body)["error"]
+    check("overflow: 400", status, 400)
+    check("overflow: llama.cpp's words (Pi compacts)", error["message"].startswith(
+        "the request exceeds the available context size: Super ROC: prompt has 230000 tokens"), True)
+    check("overflow: type", error["type"], "exceed_context_size_error")
+
+    fake.reply = response(400, INVALID)
+    status, body = await ask(port, "POST", "/v1/chat/completions", chat)
+    check("other 400 passes through unchanged", (status, body), (400, INVALID))
+
+    before = len(fake.requests)
+    for action in ("save", "park", "restore"):
+        status, body = await ask(port, "POST", f"/slots/0?action={action}", {"filename": "y.bin", "in_place": True})
+        check(f"slot {action}: 501", status, 501)
+    check("slot actions never reach the engine", len(fake.requests), before)
+
+    fake.reply = response(200, b'{"data":[{"id":"qwen4-35b-a3b"}]}')
+    status, body = await ask(port, "GET", "/v1/models")
+    check("GET /v1/models passes through", (status, json.loads(body)["data"][0]["id"]), (200, "qwen4-35b-a3b"))
+    front.close()
+    engine.close()
+
+
+def settings_checks():
+    base = {"FACTHHORIUM_MODEL": "qwen4"}
+    s = superroc.read_settings(base)
+    check("defaults", (s["kv"], s["context"], s["draft_depth"], s["vision"], s["prefill_chunk"], s["effort"]),
+          ("q8", 225280, 2, "on", 2048, "high"))
+    check("f16 default context", superroc.read_settings(dict(base, FACTHHORIUM_KV="f16"))["context"], 65536)
+    small = superroc.read_settings(dict(base, FACTHHORIUM_CONTEXT="8192"))
+    check("small context: default output limit fits", (small["context"], small["max_tokens"]), (8192, 4096))
+    for env in ({"FACTHHORIUM_KV": "q4"}, {"FACTHHORIUM_CONTEXT": "300000"}, {"FACTHHORIUM_DRAFT_DEPTH": "5"},
+                {"FACTHHORIUM_PREFILL_CHUNK": "3000"},
+                {"FACTHHORIUM_CONTEXT": "8192", "FACTHHORIUM_MAX_TOKENS": "8192"}, {"FACTHHORIUM_REASONING": "max"},
+                {"FACTHHORIUM_LORA": "x.gguf"}, {"FACTHHORIUM_PRESET": "xs-q8"}):
+        try:
+            superroc.read_settings(dict(base, **env))
+            check(f"refused {env}", "accepted", "SystemExit")
+        except SystemExit:
+            check(f"refused {env}", "SystemExit", "SystemExit")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        real = Path(tmp, "store")
+        real.mkdir()
+        params = Path(tmp, "parameter")
+        params.mkdir()
+        for rel in superroc.FILES.values():
+            (real / Path(rel).name).write_bytes(b"")
+            (params / Path(rel).name).symlink_to(real / Path(rel).name)
+        (real / "superroc").write_bytes(b"")
+        old_root = superroc.ROOT
+        superroc.ROOT = Path(tmp)
+        try:
+            env = {"FACTHHORIUM_SUPERROC_BIN": str(real / "superroc")}
+            command = superroc.engine_command(superroc.read_settings(base), "qwen4-35b-a3b", 9999, env)
+            text = " ".join(command)
+            check("command: Q8 KV switch", "FACTHHORIUM_KV_Q8=1" in command, True)
+            check("command: mounts real paths, not the symlinks", f"{real}/mtp-Qwen4-35B-A3B-Q8_0.gguf:" in text, True)
+            check("command: both shards in /models",
+                  all(f"/models/{Path(superroc.FILES[k]).name}:ro" in text for k in ("model", "table")), True)
+            check("command: MTP depth 2", "--draft-tokens 2" in text and "--speculative mtp" in text, True)
+            check("command: context and port", "--context 225280" in text and "-p 9999" in text, True)
+            lean = superroc.engine_command(superroc.read_settings(dict(base, FACTHHORIUM_VISION="off",
+                                                                        FACTHHORIUM_DRAFT_DEPTH="0",
+                                                                        FACTHHORIUM_KV="f16")), "m", 1, env)
+            text = " ".join(lean)
+            check("vision off: no projector", "--mmproj" in text or "mmproj-" in text, False)
+            check("depth 0: MTP off, no head mounted", "--speculative off" in text and "mtp-" not in text, True)
+            check("f16: no Q8 switch", "FACTHHORIUM_KV_Q8=1" in lean, False)
+            (params / Path(superroc.FILES["table"]).name).unlink()
+            try:
+                superroc.engine_command(superroc.read_settings(base), "m", 1, env)
+                check("missing n-gram table refused", "accepted", "SystemExit")
+            except SystemExit:
+                check("missing n-gram table refused", "SystemExit", "SystemExit")
+        finally:
+            superroc.ROOT = old_root
+
+
+settings_checks()
+asyncio.run(relay_checks())
+print(f"{len(FAILURES)} failure(s)")
+sys.exit(1 if FAILURES else 0)

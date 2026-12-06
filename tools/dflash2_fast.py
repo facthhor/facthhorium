@@ -11,7 +11,8 @@ Usage: python tools/dflash2_fast.py SRC_PACKAGE OUT_PACKAGE [--theta-a 0.30] [--
    Verify already derives everything from the span length (g_token_info live flags, span attention
    readers, g_spec_rows, g_spec_accept), so a shorter span is an exact shorter verify.
 2. In llm_verify only (not advance/prefill), the MoE router writes expert id -1 for dead tokens and
-   the expert matvecs (NVFP4 gate-up/down, Q5_K gate-up, Q8_0 down) skip id -1 assignments: dead
+   the expert matvecs (NVFP4 gate-up/down, Q5_K gate-up, Q8_0 down; for UD-IQ4_XS also Q4_K and IQ4_XS
+   gate-up, Q5_0 and IQ4_NL down) skip id -1 assignments: dead
    rows read no expert weights. The span-capped combine never reads dead rows.
 --cap4 P: from position P on, at most 4 rows (one span_q4 chunk). 0 = no cap.
 """
@@ -541,6 +542,10 @@ def patch_far(s, v2=False):
     return s + '\n' + '\n'.join(near.values()) + '\n' + kernels + '\n', sites
 
 
+XS_EXPERTS = ('g_moe_gu_q4_k_fused_q8_k2304_r4', 'g_moe_gu_iq4_xs_fused_q8_k2304_r4',
+              'g_moe_dn_q5_0_q8_k1152_r2', 'g_moe_dn_iq4_nl_q8_k1152_r2')
+
+
 def patch_verify(s):
     a, b = command_span(s, 'llm_verify')
     v = s[a:b]
@@ -549,6 +554,12 @@ def patch_verify(s):
                 'g_moe_gu_q5_k_fused_q8_k2304_r4', 'g_moe_dn_q8_0_q8_k1152_r2'):
         counts[old] = v.count(f'kernel.launch @{old}[')
         v = v.replace(f'kernel.launch @{old}[', f'kernel.launch @{old}_dk[')
+    # UD-IQ4_XS's coda experts (tools/xsquant.py): only present in the xs program, so km is unchanged.
+    for old in XS_EXPERTS:
+        n = v.count(f'kernel.launch @{old}[')
+        if n:
+            counts[old] = n
+            v = v.replace(f'kernel.launch @{old}[', f'kernel.launch @{old}_dk[')
     # The router launch right before a dead-skipping gate-up launch (the small-t path; the GEMM
     # path's router feeds the bucket split and stays unchanged).
     lines = v.split('\n')
@@ -560,7 +571,7 @@ def patch_verify(s):
             assert k == 1, line
             n_topk += 1
     v = '\n'.join(lines)
-    gu = counts['g_ink_moe_gu_nvfp4_w1_q8o_k2304_r4'] + counts['g_moe_gu_q5_k_fused_q8_k2304_r4']
+    gu = sum(n for k, n in counts.items() if '_gu_' in k)
     assert n_topk == gu and n_topk > 0, (n_topk, gu)
     s = s[:a] + v + s[b:]
     extra = [topk_lv(s)] + [lv_kernel(s, k, k + '_dk') for k in counts]

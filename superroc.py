@@ -98,6 +98,9 @@ def read_settings(environ):
     vision = choice("FACTHHORIUM_VISION", "on", ("on", "off"))
     effort = choice("FACTHHORIUM_REASONING", "high", EFFORTS)
     context = integer("FACTHHORIUM_CONTEXT", TESTED_CONTEXT[weights, kv], 2048, MAX_CONTEXT)
+    # concurrent execution sessions; Super ROC gives EACH its own --context of KV (SERVER.md), so 2 sessions at
+    # 163840 cost about what 1 session at 327680 does. 1 is the tested default (rati0's 1.4 parallel-chat probe).
+    sessions = integer("FACTHHORIUM_SESSIONS", 1, 1, 4)
     # the default output limit for requests that name none; Super ROC also caps each reply to the room left
     max_tokens = integer("FACTHHORIUM_MAX_TOKENS", min(32768, context // 2), 1, context - 1)
     # MTP proposes this many tokens per step; 2 is the tested depth, 0 turns the drafter off.
@@ -110,6 +113,7 @@ def read_settings(environ):
         "weights": weights,
         "kv": kv,
         "context": context,
+        "sessions": sessions,
         "tested_context": TESTED_CONTEXT[weights, kv],
         "vision": vision,
         "draft_depth": depth,
@@ -180,7 +184,7 @@ def engine_command(settings, model_id, port, environ):
         "-i", "127.0.0.1", "-p", str(port),
         "-m", inside["model"], *(["--mmproj", inside["mmproj"]] if "mmproj" in inside else []),
         "--served-model-name", model_id, "--accept-any-model-name",
-        "--context", str(settings["context"]), "--sessions", "1",
+        "--context", str(settings["context"]), "--sessions", str(settings.get("sessions", 1)),
         *speculative,
         "--reasoning-effort", settings["effort"], "--max-tokens", str(settings["max_tokens"]),
         "--cache-floor-bytes", "0", "--cache-ram-bytes", str(CACHE_RAM_BYTES),

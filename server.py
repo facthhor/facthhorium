@@ -248,17 +248,20 @@ def relative_time():
     return f"{minutes}.{secs:02d}.{millis:03d}.{micros:03d}"
 
 
-def record_speed(prompt_tokens, gen_tokens, started, first_token, last_token):
+def record_speed(prompt_tokens, gen_tokens, started, first_token, last_token, cached_tokens=0):
     # The first generated token ends prefill. Only subsequent tokens have
     # measured decode intervals. Keep total context based on the full usage.
+    # The prompt line counts only the tokens prefilled this request, as
+    # llama.cpp's does: tokens the prefix cache already held took no work.
     prompt_ms = (first_token - started) * 1000.0
     gen_ms = (last_token - first_token) * 1000.0
     _SPEED["task"] += 1
     task = _SPEED["task"]
     rel = relative_time()
     ctx = prompt_tokens + gen_tokens
+    processed = max(0, prompt_tokens - max(0, cached_tokens))
     line = (
-        f"{rel} I slot print_timing: id  0 | task {task} | prompt eval time = {prompt_ms:.2f} ms / {prompt_tokens} tokens (prompt)\n"
+        f"{rel} I slot print_timing: id  0 | task {task} | prompt eval time = {prompt_ms:.2f} ms / {processed} tokens (prompt)\n"
         f"{rel} I slot print_timing: id  0 | task {task} |        eval time = {gen_ms:.2f} ms / {gen_tokens - 1} tokens (generation)\n"
         f"{rel} I slot      release: id  0 | task {task} | stop processing: n_tokens = {ctx}, truncated = 0\n"
     )
@@ -355,14 +358,164 @@ async def close_writer(writer):
             await writer.wait_closed()
 
 
+REPLY_KEEP_BYTES = 4 * 1024 * 1024
+
+
+def keep_reply(reply, delta, finish):
+    """Accumulate one streamed (or whole, non-streamed) assistant message into `reply`."""
+    if finish:
+        reply["finish"] = finish
+    if not reply["kept"] or not isinstance(delta, dict):
+        return
+    for key, field in (("content", "content"), ("reasoning_content", "reasoning"), ("reasoning", "reasoning")):
+        if isinstance(delta.get(key), str):
+            reply[field] += delta[key]
+    for i, call in enumerate(delta.get("tool_calls") or []):
+        if not isinstance(call, dict):
+            continue
+        slot = reply["tool_calls"].setdefault(call.get("index", i), {"id": "", "name": "", "arguments": ""})
+        slot["id"] = call.get("id") or slot["id"]
+        function = call.get("function") or {}
+        slot["name"] = function.get("name") or slot["name"]
+        if isinstance(function.get("arguments"), str):
+            slot["arguments"] += function["arguments"]
+    size = len(reply["content"]) + len(reply["reasoning"]) + sum(len(c["arguments"]) for c in reply["tool_calls"].values())
+    if size > REPLY_KEEP_BYTES:
+        reply["kept"] = False
+
+
+def _digest(value):
+    return hashlib.sha1(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:10]
+
+
+def _text(content):
+    if isinstance(content, str) or content is None:
+        return content or ""
+    return "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") in (None, "text"))
+
+
+def _first_difference(a, b):
+    i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
+    return f"char {i} of {len(a)}/{len(b)}: streamed {a[max(0, i - 20):i + 20]!r} vs sent {b[max(0, i - 20):i + 20]!r}"
+
+
+class CacheWatch:
+    """Why did a turn re-read? (12-03, V05-BOARD P1 #3)
+
+    Loom reuses a conversation only while the new history extends, token for token, what the engine holds: its
+    one idle row, else one of two automatic prefix entries. It never rewinds the row to a divergence, so any
+    difference falls back to those entries, which in a long conversation are early or another conversation's:
+    a full re-read. For each chat request this logs, when the reused prefix (cached_tokens) falls short of what
+    the previous turn left, the likely cause: another conversation used the engine in between, the previous reply
+    was cut by max_tokens, or the client's history differs from what was streamed (first differing message or
+    field). Logging only: requests and replies pass through unchanged."""
+
+    def __init__(self):
+        self.convs = {}
+        self.last_key = None
+
+    def request(self, body):
+        try:
+            payload = json.loads(body)
+            messages = payload["messages"]
+            assert isinstance(messages, list) and messages
+        except (ValueError, KeyError, TypeError, AssertionError, UnicodeError):
+            return None
+        key = _digest([payload.get("tools"), messages[:2]])
+        digests = [_digest(m) for m in messages]
+        causes = []
+        prev = self.convs.get(key)
+        expected = None
+        if prev is None:
+            causes.append("new conversation")
+        else:
+            n = len(prev["digests"])
+            changed = next((i for i in range(min(n, len(digests))) if digests[i] != prev["digests"][i]), None)
+            if changed is not None:
+                role = messages[changed].get("role") if isinstance(messages[changed], dict) else "?"
+                causes.append(f"client changed message {changed} ({role}) of {n}")
+            elif len(messages) <= n:
+                causes.append(f"history not extended ({len(messages)} messages, previous request had {n})")
+            else:
+                expected = prev["held"]
+                causes += self.echo_differences(prev["reply"], messages[n])
+            if prev["reply"].get("finish") == "length":
+                causes.append("previous reply was cut by max_tokens")
+            if self.last_key not in (None, key):
+                causes.append(f"conversation {self.last_key} used the engine since")
+        return {"key": key, "digests": digests, "expected": expected, "causes": causes,
+                "held": prev["held"] if prev else None}
+
+    @staticmethod
+    def echo_differences(reply, echo):
+        """How the client's copy of the previous reply differs from what was streamed."""
+        if not reply.get("kept"):
+            return []
+        if not isinstance(echo, dict) or echo.get("role") != "assistant":
+            role = echo.get("role") if isinstance(echo, dict) else type(echo).__name__
+            return [f"message after the previous history is {role}, not the assistant reply"]
+        out = []
+        sent_reasoning = echo.get("reasoning_content") or echo.get("reasoning") or ""
+        if not isinstance(sent_reasoning, str):
+            sent_reasoning = ""
+        if sent_reasoning != reply["reasoning"]:
+            out.append("reasoning differs: " + _first_difference(reply["reasoning"], sent_reasoning))
+        sent_content = _text(echo.get("content"))
+        if sent_content != reply["content"]:
+            out.append("content differs: " + _first_difference(reply["content"], sent_content))
+        calls = [c for _, c in sorted(reply["tool_calls"].items())]
+        sent = echo.get("tool_calls") or []
+        if len(sent) != len(calls):
+            out.append(f"{len(sent)} tool calls sent back, {len(calls)} streamed")
+        for i, (mine, theirs) in enumerate(zip(calls, sent)):
+            function = theirs.get("function", {}) if isinstance(theirs, dict) else {}
+            if function.get("name") != mine["name"]:
+                out.append(f"tool call {i} name {function.get('name')!r} vs streamed {mine['name']!r}")
+            args = function.get("arguments")
+            try:
+                same = (json.loads(args) if isinstance(args, str) else args) == json.loads(mine["arguments"] or "{}")
+            except ValueError:
+                same = False
+            if not same:
+                out.append(f"tool call {i} arguments differ")
+        return out
+
+    def response(self, ctx, usage, reply):
+        if ctx is None or not isinstance(usage, dict):
+            return
+        prompt = usage.get("prompt_tokens") or 0
+        details = usage.get("prompt_tokens_details")
+        cached = details.get("cached_tokens") if isinstance(details, dict) else None
+        cached = cached if isinstance(cached, int) else 0
+        held = prompt + (usage.get("completion_tokens") or 0)
+        key, causes = ctx["key"], ctx["causes"]
+        # what this conversation's previous turn left in the engine, as far as this prompt could use it
+        left = min(ctx["held"], prompt) if ctx["held"] is not None else None
+        short = left is not None and cached < left - 256
+        if short or self.last_key not in (None, key):
+            log_relay(f"cache: conversation {key} prompt {prompt} reused {cached}"
+                      f" (its previous turn left {left if left is not None else 'nothing'})"
+                      f"{' SHORT' if short else ''}: {'; '.join(causes) or 'no client-side difference found'}")
+        self.convs.pop(key, None)
+        self.convs[key] = {"digests": ctx["digests"], "reply": reply, "held": held}
+        while len(self.convs) > 8:
+            self.convs.pop(next(iter(self.convs)))
+        self.last_key = key
+
+
+CACHE_WATCH = CacheWatch()
+
+
 class StreamTiming:
-    """Observe Loom's unencoded SSE without retaining response text."""
+    """Observe Loom's unencoded SSE; keeps the reply text (capped) for CacheWatch."""
     def __init__(self):
         self.pending = bytearray()
         self.first = self.last = None
         self.usage = None
         self.done = self.failed = False
         self.skip_line = False
+        # the streamed reply, for CacheWatch (capped: a reply past REPLY_KEEP_BYTES is not compared)
+        self.reply = {"content": "", "reasoning": "", "tool_calls": {}, "finish": None, "kept": True}
 
     def feed(self, data, now):
         # Loom emits one data line per event. Long tool arguments still pass
@@ -395,6 +548,7 @@ class StreamTiming:
                                 if self.first is None:
                                     self.first = now
                                 self.last = now
+                            keep_reply(self.reply, delta, choice.get("finish_reason"))
             self.pending.clear()
             self.skip_line = False
 
@@ -402,8 +556,12 @@ class StreamTiming:
         if self.done and not self.failed and self.usage and self.first and self.last > self.first:
             prompt = self.usage.get("prompt_tokens", 0)
             generated = self.usage.get("completion_tokens", 0)
+            details = self.usage.get("prompt_tokens_details")
+            cached = details.get("cached_tokens") if isinstance(details, dict) else 0
+            if not isinstance(cached, int):
+                cached = 0
             if prompt > 0 and generated > 1:
-                record_speed(prompt, generated, started, self.first, self.last)
+                record_speed(prompt, generated, started, self.first, self.last, cached)
 
 
 class SSEFrames:
@@ -777,6 +935,7 @@ async def relay(path, client_reader, client_writer):
             client_writer.write(await slot_action(path, int(slot.group(1)), slot.group(2).decode(), body))
             await client_writer.drain()
             return
+        watch = await asyncio.to_thread(CACHE_WATCH.request, body) if is_chat and body else None
         if is_chat:
             side = "upstream request"
             await reopen_if_parked(path)
@@ -887,14 +1046,20 @@ async def relay(path, client_reader, client_writer):
                 await client_writer.drain()
         if plain is not None:
             with contextlib.suppress(ValueError, UnicodeError, AttributeError):
-                usage = json.loads(plain).get("usage") or {}
+                answer = json.loads(plain)
+                usage = answer.get("usage") or {}
                 if usage.get("prompt_tokens"):
                     _SLOTS["context"] = usage["prompt_tokens"] + usage.get("completion_tokens", 0)
+                    reply = {"content": "", "reasoning": "", "tool_calls": {}, "finish": None, "kept": True}
+                    choice = (answer.get("choices") or [{}])[0]
+                    keep_reply(reply, choice.get("message") or {}, choice.get("finish_reason"))
+                    CACHE_WATCH.response(watch, usage, reply)
         if timing is not None:
             timing.record(started)
             if timing.done and not timing.failed and timing.usage:
                 # what the engine holds after this reply: what a slot save in place reports
                 _SLOTS["context"] = timing.usage.get("prompt_tokens", 0) + timing.usage.get("completion_tokens", 0)
+                CACHE_WATCH.response(watch, timing.usage, timing.reply)
     except (OSError, EOFError, ValueError, asyncio.LimitOverrunError) as exc:
         log_relay(f"{side}: {type(exc).__name__} ({exc}); response_started={wrote_response}")
         with contextlib.suppress(OSError):
@@ -944,12 +1109,17 @@ def exec_loom(path):
         raise RuntimeError("loom-serve was not found on PATH; install hrx-loom first")
     light = os.environ.get("RATI0_LOOM_LIGHT") == "1"
     device = "amdgpu" if light else "amdgpu://?completion_spin_ns=4294967295"
+    # Loom grows to this budget whatever the context length (12-03: ~25.3 GiB of 26 at 48K and at 99K), so on a
+    # 32 GB machine it decides how much is left for the desktop. FACTHHORIUM_MEMORY sets it, e.g. 24gib.
+    memory = os.environ.get("FACTHHORIUM_MEMORY", "26gib")
+    if not re.fullmatch(r"[1-9]\d*(?:gib|mib)", memory):
+        raise RuntimeError(f"FACTHHORIUM_MEMORY must look like 24gib or 24576mib, not {memory!r}")
     resource_options = [
         "--wait_mode=blocking",
         "--workers=4",
         "--workspace_idle_ms=8000",
         "--parameter_idle_ms=60000",
-        "--memory_bytes=26gib",
+        "--memory_bytes=" + memory,
     ] if light else []
     # The deployment document sits next to the socket, in the run's temporary directory.
     document = Path(path).with_name("deployment.json")

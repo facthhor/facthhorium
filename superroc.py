@@ -20,18 +20,49 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 
 MODEL_ID = "qwen4-35b-a3b"
-# Unsloth's UD-IQ4_XS: shard 1 is the model (with its own MTP block, unused: the ggml-org head drafts better),
-# shard 2 the per-layer n-gram table. Super ROC reads the BF16 projector only.
-FILES = {
-    "model": "parameter/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-    "table": "parameter/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+# The trunk per FACTHHORIUM_WEIGHTS: shard 1 is the model (with its own MTP block, unused: the ggml-org head
+# drafts better), shard 2 the per-layer n-gram table, looked up from disk per token (no GPU memory).
+#   gsq-iq3xxs  ISTA-DASLab's GSQ-RCO IQ3_XXS (3.25 bpw, per-layer i-quant experts), the default since
+#               v0.5.2-preview: 2.4 GiB less GPU memory than UD-IQ4_XS at the same context, about the same decode
+#               speed, +1.8% wikitext perplexity. Its shard 2 is Unsloth's IQ4_NL table under the GSQ name (the
+#               same checkpoint tensor; ISTA ships it at BF16, 41 GB, which Super ROC reads at twice the disk
+#               bytes per token, or at Q8_0, which Super ROC does not read).
+#   ud-iq4xs    Unsloth's UD-IQ4_XS, the v0.5.1-preview weights.
+WEIGHTS = {
+    "gsq-iq3xxs": {
+        "model": "parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        "table": "parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+    },
+    "ud-iq4xs": {
+        "model": "parameter/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        "table": "parameter/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+    },
+}
+DEFAULT_WEIGHTS = "gsq-iq3xxs"
+# Shared by both trunks. Super ROC reads the BF16 projector only.
+SHARED_FILES = {
     "mtp": "parameter/mtp-Qwen4-35B-A3B-Q8_0.gguf",
     "mmproj": "parameter/mmproj-Qwen4-35B-A3B-BF16.gguf",
 }
-MAX_CONTEXT = 262144  # the model's own window
-# The largest context tested on a 32 GB Radeon 8060S machine per KV format (with vision and MTP depth 2):
-# Q8 at 225,280 left 2.0-2.2 GB of system memory free (2026-12-06); FP16 was tested to 65,536.
-TESTED_CONTEXT = {"q8": 225280, "f16": 65536}
+
+
+def files(settings):
+    """Every file the settings' weights name, by role."""
+    return {**WEIGHTS[settings["weights"]], **SHARED_FILES}
+
+
+# The model's own window: 1,048,576 tokens, native (default RoPE, no YaRN; qwen4exp.context_length). Memory sets
+# the usable context: the Q8 KV cache takes 12.35 KiB per token (FP16 about twice that).
+MAX_CONTEXT = 1048576
+# The default context per weights and KV format, tested on a 32 GB Radeon 8060S machine with vision and MTP
+# depth 2 (2026-12-06): GSQ with Q8 at 327,680 leaves about 4 GiB of system memory available; UD-IQ4_XS with Q8 at
+# 225,280 left 2.0-2.2 GB. FP16 was tested to 65,536 on UD-IQ4_XS (GSQ needs less memory than that).
+TESTED_CONTEXT = {
+    ("gsq-iq3xxs", "q8"): 327680,
+    ("gsq-iq3xxs", "f16"): 65536,
+    ("ud-iq4xs", "q8"): 225280,
+    ("ud-iq4xs", "f16"): 65536,
+}
 PREFILL_CHUNKS = (512, 1024, 2048, 4096)
 EFFORTS = ("low", "high", "xhigh")  # the reasoning efforts Qwen4's chat template knows, besides off
 ENGINE_BINARY = "runtime/superroc"  # superroc/build.sh writes it
@@ -62,10 +93,11 @@ def read_settings(environ):
             raise SystemExit(f"{name}={environ[name]!r} must be one of {', '.join(allowed)}")
         return value
 
+    weights = choice("FACTHHORIUM_WEIGHTS", DEFAULT_WEIGHTS, tuple(WEIGHTS))
     kv = choice("FACTHHORIUM_KV", "q8", ("q8", "f16"))
     vision = choice("FACTHHORIUM_VISION", "on", ("on", "off"))
     effort = choice("FACTHHORIUM_REASONING", "high", EFFORTS)
-    context = integer("FACTHHORIUM_CONTEXT", TESTED_CONTEXT[kv], 2048, MAX_CONTEXT)
+    context = integer("FACTHHORIUM_CONTEXT", TESTED_CONTEXT[weights, kv], 2048, MAX_CONTEXT)
     # the default output limit for requests that name none; Super ROC also caps each reply to the room left
     max_tokens = integer("FACTHHORIUM_MAX_TOKENS", min(32768, context // 2), 1, context - 1)
     # MTP proposes this many tokens per step; 2 is the tested depth, 0 turns the drafter off.
@@ -74,10 +106,11 @@ def read_settings(environ):
     if chunk not in PREFILL_CHUNKS:
         raise SystemExit(f"FACTHHORIUM_PREFILL_CHUNK={chunk} must be one of {', '.join(map(str, PREFILL_CHUNKS))}")
     return {
-        "preset": f"qwen4-xs-{kv}",
+        "preset": f"qwen4-{weights}-{kv}",
+        "weights": weights,
         "kv": kv,
         "context": context,
-        "tested_context": TESTED_CONTEXT[kv],
+        "tested_context": TESTED_CONTEXT[weights, kv],
         "vision": vision,
         "draft_depth": depth,
         "max_tokens": max_tokens,
@@ -89,10 +122,10 @@ def read_settings(environ):
 def run_tags(settings):
     """The weights name, drafter tag and settings note for the run header."""
     drafter = f"mtp-d{settings['draft_depth']}" if settings["draft_depth"] else "none"
-    note = (f"Qwen4 UD-IQ4_XS on Super ROC, {settings['kv'].upper()} KV, vision {settings['vision']}, "
+    note = (f"Qwen4 {settings['weights']} on Super ROC, {settings['kv'].upper()} KV, vision {settings['vision']}, "
             f"reasoning {settings['effort']}, max_tokens {settings['max_tokens']}, "
             f"prefill chunk {settings['prefill_chunk']}")
-    return Path(FILES["model"]).name, drafter, note
+    return Path(files(settings)["model"]).name, drafter, note
 
 
 def _resolve(relative, what):
@@ -122,11 +155,12 @@ def engine_command(settings, model_id, port, environ):
         needed.append("mmproj")
     if settings["draft_depth"]:
         needed.append("mtp")
-    mounts, inside = [], {}
+    mounts, inside, paths = [], {}, files(settings)
     for key in needed:
         # each file is mounted by its real path, so parameter/ may hold symlinks; both shards share /models
-        real = _resolve(FILES[key], Path(FILES[key]).name)
-        inside[key] = "/models/" + Path(FILES[key]).name
+        # under the names in parameter/ (the engine finds shard 2 by shard 1's name)
+        real = _resolve(paths[key], Path(paths[key]).name)
+        inside[key] = "/models/" + Path(paths[key]).name
         mounts += ["-v", f"{real}:{inside[key]}:ro"]
     engine_env = {
         "LFN_PREFILL_CHUNK": str(settings["prefill_chunk"]),

@@ -42,6 +42,90 @@ index 9171e85..3db6926 100644
  }
  
  namespace {
+diff --git a/src/core/gguf_reader.hpp b/src/core/gguf_reader.hpp
+index 506f7d4..469e8de 100644
+--- a/src/core/gguf_reader.hpp
++++ b/src/core/gguf_reader.hpp
+@@ -35,9 +35,15 @@ enum class GgmlType : std::uint16_t {
+   kQ6_K = 14,
+   kQ8_K = 15,
+   kIQ2_XXS = 16,
++  // FACTHHORIUM: the other llama.cpp i-quants, for GSQ-RCO's Qwen4 experts.
++  kIQ2_XS = 17,
++  kIQ3_XXS = 18,
++  kIQ1_S = 19,
+   kIQ4_NL = 20,
+   kIQ3_S = 21,
++  kIQ2_S = 22,
+   kIQ4_XS = 23,
++  kIQ1_M = 29,
+   kI32 = 26,
+   kBF16 = 30,
+   /// ROCmFP4: E2M1-derived 4-bit codes plus dual half-block UE4M3
+@@ -83,10 +89,20 @@ enum class GgmlType : std::uint16_t {
+       return "Q8_K";
+     case GgmlType::kIQ2_XXS:
+       return "IQ2_XXS";
++    case GgmlType::kIQ2_XS:
++      return "IQ2_XS";
++    case GgmlType::kIQ3_XXS:
++      return "IQ3_XXS";
++    case GgmlType::kIQ1_S:
++      return "IQ1_S";
+     case GgmlType::kIQ4_NL:
+       return "IQ4_NL";
+     case GgmlType::kIQ3_S:
+       return "IQ3_S";
++    case GgmlType::kIQ2_S:
++      return "IQ2_S";
++    case GgmlType::kIQ1_M:
++      return "IQ1_M";
+     case GgmlType::kIQ4_XS:
+       return "IQ4_XS";
+     case GgmlType::kI32:
+diff --git a/src/core/quant/ggml_dequant.cpp b/src/core/quant/ggml_dequant.cpp
+index 334bf6f..1ec55cb 100644
+--- a/src/core/quant/ggml_dequant.cpp
++++ b/src/core/quant/ggml_dequant.cpp
+@@ -196,6 +196,22 @@ std::size_t QuantizedRowBytes(core::GgmlType type,
+     case core::GgmlType::kIQ2_XXS:
+       block_bytes = 66;
+       break;
++    // FACTHHORIUM: ggml block_iq2_xs / iq2_s / iq3_xxs / iq1_s / iq1_m.
++    case core::GgmlType::kIQ2_XS:
++      block_bytes = 74;
++      break;
++    case core::GgmlType::kIQ2_S:
++      block_bytes = 82;
++      break;
++    case core::GgmlType::kIQ3_XXS:
++      block_bytes = 98;
++      break;
++    case core::GgmlType::kIQ1_S:
++      block_bytes = 50;
++      break;
++    case core::GgmlType::kIQ1_M:
++      block_bytes = 56;
++      break;
+     case core::GgmlType::kQ3_K:
+       block_bytes = sizeof(block_q3_K);
+       break;
+diff --git a/src/core/quant/ggml_dequant.hpp b/src/core/quant/ggml_dequant.hpp
+index 3128cfc..badf259 100644
+--- a/src/core/quant/ggml_dequant.hpp
++++ b/src/core/quant/ggml_dequant.hpp
+@@ -162,6 +162,11 @@ inline constexpr std::int8_t kValuesIq4Nl[16] = {
+       return 32;
+     case core::GgmlType::kQ2_K:
+     case core::GgmlType::kIQ2_XXS:
++    case core::GgmlType::kIQ2_XS:
++    case core::GgmlType::kIQ2_S:
++    case core::GgmlType::kIQ3_XXS:
++    case core::GgmlType::kIQ1_S:
++    case core::GgmlType::kIQ1_M:
+     case core::GgmlType::kIQ4_XS:
+     case core::GgmlType::kIQ3_S:
+     case core::GgmlType::kQ3_K:
 diff --git a/src/models/qwen/chat_template.cpp b/src/models/qwen/chat_template.cpp
 index 5ffb849..6e7327b 100644
 --- a/src/models/qwen/chat_template.cpp
@@ -85,6 +169,24 @@ index 9c6471a..0c9da24 100644
    // GLIMMER: both muse-glimmer GGUFs carry this template.
    [[nodiscard]] static constexpr std::string_view
    MuseGlimmerTemplateSha256() noexcept {
+diff --git a/src/models/qwen38_flash_next/CMakeLists.txt b/src/models/qwen38_flash_next/CMakeLists.txt
+index d946158..774be33 100644
+--- a/src/models/qwen38_flash_next/CMakeLists.txt
++++ b/src/models/qwen38_flash_next/CMakeLists.txt
+@@ -27,6 +27,13 @@ if (ENGINE_ENABLE_HIP)
+   set(QFN_MMQ_SOURCES
+     ${QFN_MMQ_DIR}/qfn_ggml_stubs.hip.cpp
+     ${QFN_MMQ_DIR}/qfn_mmq.hip.cpp
++    # FACTHHORIUM: GSQ-RCO's i-quant routed experts, one mmq type per file.
++    ${QFN_MMQ_DIR}/qfn_mmq_iq1_s.hip.cpp
++    ${QFN_MMQ_DIR}/qfn_mmq_iq2_xxs.hip.cpp
++    ${QFN_MMQ_DIR}/qfn_mmq_iq2_xs.hip.cpp
++    ${QFN_MMQ_DIR}/qfn_mmq_iq2_s.hip.cpp
++    ${QFN_MMQ_DIR}/qfn_mmq_iq3_xxs.hip.cpp
++    ${QFN_MMQ_DIR}/qfn_mmq_iq3_s.hip.cpp
+     ${QFN_MMQ_DIR}/mmid.hip.cpp
+     ${QFN_MMQ_DIR}/mmvq.hip.cpp
+     ${QFN_MMQ_DIR}/moe_wave64.hip.cpp
 diff --git a/src/models/qwen38_flash_next/continuation_layout.cpp b/src/models/qwen38_flash_next/continuation_layout.cpp
 index a48ae51..7c91bcb 100644
 --- a/src/models/qwen38_flash_next/continuation_layout.cpp
@@ -119,7 +221,7 @@ index a48ae51..7c91bcb 100644
          0);
      add(ContinuationPart::kDraftRawKeys, 0,
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/batch.cpp b/src/models/qwen38_flash_next/kernels/rocm/batch.cpp
-index a1c8e6c..9e4651c 100644
+index a1c8e6c..62ff514 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/batch.cpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/batch.cpp
 @@ -47,6 +47,8 @@ WeightType EmbeddingType(core::GgmlType type) {
@@ -131,8 +233,16 @@ index a1c8e6c..9e4651c 100644
      default:
        throw std::logic_error("unsupported Flash-Next embedding format");
    }
+@@ -649,6 +651,7 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
+   // MTP block's eh_proj halves run here at draft rows x streams).
+   if (w.type == core::GgmlType::kQ6_K || w.type == core::GgmlType::kQ4_K ||
+       w.type == core::GgmlType::kQ5_K ||
++      w.type == core::GgmlType::kIQ4_XS ||  // FACTHHORIUM: GSQ-RCO
+       w.type == core::GgmlType::kQ4_0_ROCMFP4 ||
+       w.type == core::GgmlType::kQ4_0_ROCMFP4_FAST) {
+     for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/device_model.cpp b/src/models/qwen38_flash_next/kernels/rocm/device_model.cpp
-index 54c96fc..6ccdcc2 100644
+index 54c96fc..da91d22 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/device_model.cpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/device_model.cpp
 @@ -5,6 +5,7 @@
@@ -143,7 +253,17 @@ index 54c96fc..6ccdcc2 100644
  #include <cstdio>
  #include <cstdlib>
  #include <cstring>
-@@ -497,14 +498,85 @@ struct Uploader {
+@@ -312,7 +313,8 @@ struct Uploader {
+     // them. The head gate is by role, so only the trunk/sidecar LM heads
+     // reach Copy as Q6_K.
+     if ((t.type == core::GgmlType::kQ6_K || t.type == core::GgmlType::kQ5_K ||
+-         t.type == core::GgmlType::kQ4_K) &&
++         t.type == core::GgmlType::kQ4_K ||
++         t.type == core::GgmlType::kIQ4_XS) &&  // FACTHHORIUM: GSQ-RCO
+         t.experts == 1) {
+       // Qwen4's K-quant dense projections read the same Q8_1 slots.
+       max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
+@@ -497,14 +499,155 @@ struct Uploader {
      return d;
    }
  
@@ -174,32 +294,42 @@ index 54c96fc..6ccdcc2 100644
 +    }
 +    allocations.push_back(ptr);
 +    bytes += size + kTailMargin;
++    // In row chunks, so a large table (the BF16 token embedding) never
++    // needs a whole F32 copy on the host.
++    constexpr std::uint64_t kChunkRows = 4096;
 +    std::vector<float> rows;
-+    if (!HostF32Rows(t, &rows)) {
-+      Fail("host dequantisation failed for " + std::string(t.name));
-+      return d;
-+    }
-+    std::vector<std::uint8_t> q(size);
-+    const std::size_t blocks = rows.size() / 32;
-+    for (std::size_t b = 0; b < blocks; ++b) {
-+      const float* x = rows.data() + b * 32;
-+      float amax = 0.0F;
-+      for (int i = 0; i < 32; ++i) {
-+        amax = std::max(amax, std::abs(x[i]));
++    std::vector<std::uint8_t> q;
++    for (std::uint64_t r0 = 0; r0 < t.rows; r0 += kChunkRows) {
++      TensorRef part = t;
++      part.rows = std::min<std::uint64_t>(kChunkRows, t.rows - r0);
++      part.data = static_cast<const std::uint8_t*>(t.data) + r0 * t.RowBytes();
++      if (!HostF32Rows(part, &rows)) {
++        Fail("host dequantisation failed for " + std::string(t.name));
++        return d;
 +      }
-+      const float scale = amax / 127.0F;
-+      const float inv = scale != 0.0F ? 1.0F / scale : 0.0F;
-+      std::uint8_t* out = q.data() + b * 34;
-+      const std::uint16_t h = superroc::quant::FloatToFp16(scale);
-+      std::memcpy(out, &h, sizeof(h));
-+      for (int i = 0; i < 32; ++i) {
-+        out[2 + i] = static_cast<std::uint8_t>(
-+            static_cast<std::int8_t>(std::lround(x[i] * inv)));
++      q.assign(row_bytes * part.rows, 0);
++      const std::size_t blocks = rows.size() / 32;
++      for (std::size_t b = 0; b < blocks; ++b) {
++        const float* x = rows.data() + b * 32;
++        float amax = 0.0F;
++        for (int i = 0; i < 32; ++i) {
++          amax = std::max(amax, std::abs(x[i]));
++        }
++        const float scale = amax / 127.0F;
++        const float inv = scale != 0.0F ? 1.0F / scale : 0.0F;
++        std::uint8_t* out = q.data() + b * 34;
++        const std::uint16_t h = superroc::quant::FloatToFp16(scale);
++        std::memcpy(out, &h, sizeof(h));
++        for (int i = 0; i < 32; ++i) {
++          out[2 + i] = static_cast<std::uint8_t>(
++              static_cast<std::int8_t>(std::lround(x[i] * inv)));
++        }
 +      }
-+    }
-+    if (hipMemcpy(ptr, q.data(), size, hipMemcpyHostToDevice) != hipSuccess) {
-+      Fail("Q8_0 upload failed for " + std::string(t.name));
-+      return d;
++      if (hipMemcpy(static_cast<std::uint8_t*>(ptr) + r0 * row_bytes, q.data(),
++                    q.size(), hipMemcpyHostToDevice) != hipSuccess) {
++        Fail("Q8_0 upload failed for " + std::string(t.name));
++        return d;
++      }
 +    }
 +    (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin,
 +                         nullptr);
@@ -209,6 +339,66 @@ index 54c96fc..6ccdcc2 100644
 +    d.rows = static_cast<std::uint32_t>(t.rows);
 +    d.experts = 1;
 +    max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
++    return d;
++  }
++
++  // FACTHHORIUM: GSQ-RCO routed experts. IQ1_M has decode (mmvq) but no
++  // prefill (mmq) kernels upstream, so it is repacked exactly to Q6_K on the
++  // device (qfn_repack_iq1_m_q6_K; 3.75x its bytes, one or two layers per
++  // build). FACTHHORIUM_REPACK_CHECK=1 decodes both and counts mismatches.
++  DeviceTensor ExpertMatrix(const TensorRef& t) {
++    if (t.type != core::GgmlType::kIQ1_M) {
++      return Copy(t);
++    }
++    DeviceTensor d;
++    if (t.empty() || !ok) {
++      return d;
++    }
++    const std::uint64_t blocks = t.cols / 256 * t.rows * t.experts;
++    const std::size_t size = blocks * 210;
++    void* ptr = nullptr;
++    if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
++      Fail("device allocation failed for " + std::string(t.name));
++      return d;
++    }
++    if (Measuring()) {
++      return d;
++    }
++    allocations.push_back(ptr);
++    bytes += size + kTailMargin;
++    void* raw = nullptr;
++    if (hipMalloc(&raw, t.SizeBytes()) != hipSuccess) {
++      Fail("IQ1_M staging allocation failed for " + std::string(t.name));
++      return d;
++    }
++    const char* check_env = std::getenv("FACTHHORIUM_REPACK_CHECK");
++    const bool check = check_env != nullptr && check_env[0] == '1';
++    std::int64_t rc = -1;
++    if (stager.Copy(shard_base + t.shard, t.file_offset, t.SizeBytes(), raw,
++                    error) &&
++        stager.Finish(error) && hipDeviceSynchronize() == hipSuccess) {
++      rc = qfn_repack_iq1_m_q6_K(raw, ptr, static_cast<std::int64_t>(blocks),
++                                 check ? 1 : 0, nullptr);
++    }
++    (void)hipFree(raw);
++    if (rc != 0) {
++      Fail("IQ1_M -> Q6_K repack " +
++           std::string(rc > 0 ? "mismatched " + std::to_string(rc) + " values"
++                              : "failed") +
++           " for " + std::string(t.name));
++      return d;
++    }
++    if (check) {
++      std::fprintf(stderr, "FACTHHORIUM_REPACK_CHECK %s: IQ1_M -> Q6_K exact\n",
++                   std::string(t.name).c_str());
++    }
++    (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin,
++                         nullptr);
++    d.data = ptr;
++    d.type = core::GgmlType::kQ6_K;
++    d.cols = static_cast<std::uint32_t>(t.cols);
++    d.rows = static_cast<std::uint32_t>(t.rows);
++    d.experts = static_cast<std::uint32_t>(t.experts);
 +    return d;
 +  }
 +
@@ -231,7 +421,48 @@ index 54c96fc..6ccdcc2 100644
          !Measuring()) {
        std::vector<float> rows;
        if (!HostF32Rows(m.inject, &rows)) {
-@@ -637,6 +709,16 @@ struct Uploader {
+@@ -542,7 +685,8 @@ struct Uploader {
+         l.ssm_qkv.type == l.ssm_gate.type &&
+         (l.ssm_qkv.type == core::GgmlType::kQ4_K ||
+          l.ssm_qkv.type == core::GgmlType::kQ5_K ||
+-         l.ssm_qkv.type == core::GgmlType::kQ6_K) &&
++         l.ssm_qkv.type == core::GgmlType::kQ6_K ||
++         l.ssm_qkv.type == core::GgmlType::kIQ4_XS) &&
+         l.ssm_qkv.cols == l.ssm_gate.cols && l.ssm_qkv.experts == 1 &&
+         l.ssm_qkv.shard == l.ssm_gate.shard &&
+         l.ssm_gate.file_offset ==
+@@ -602,9 +746,9 @@ struct Uploader {
+       d.ple_conv1d = Copy(l.ple_conv1d);
+     }
+     d.router = Stack({&l.router, &l.shexp_gate_inp});
+-    d.ffn_gate_exps = Copy(l.ffn_gate_exps);
+-    d.ffn_up_exps = Copy(l.ffn_up_exps);
+-    d.ffn_down_exps = Copy(l.ffn_down_exps);
++    d.ffn_gate_exps = ExpertMatrix(l.ffn_gate_exps);
++    d.ffn_up_exps = ExpertMatrix(l.ffn_up_exps);
++    d.ffn_down_exps = ExpertMatrix(l.ffn_down_exps);
+     d.shexp_gate = Copy(l.shexp_gate);
+     d.shexp_up = Copy(l.shexp_up);
+     d.shexp_down = Copy(l.shexp_down);
+@@ -629,6 +773,17 @@ struct Uploader {
+     // exactly as before — and by shape (K a multiple of 256), else the old
+     // F32 expand runs as a fallback. The Q8_0 head path is untouched.
+     const auto copy_embedding = [&](const TensorRef& t, bool is_head) {
++      // FACTHHORIUM: GSQ-RCO keeps token_embd at BF16 (1.02 GB on device).
++      // FACTHHORIUM_EMBD_Q8=1 stores it as Q8_0 (0.54 GB; the lookup reads
++      // Q8_0 rows in place): wikitext PPL +0.46% at 2,048 (5.4470 against
++      // 5.4223), so the exact table stays the default. Decided before the
++      // measure shortcut so both passes request the same bytes.
++      if (!is_head && t.type == core::GgmlType::kBF16 && t.cols % 32 == 0) {
++        const char* q8 = std::getenv("FACTHHORIUM_EMBD_Q8");
++        if (q8 != nullptr && q8[0] == '1') {
++          return CopyHostQ8_0(t);
++        }
++      }
+       // The measure pass only counts bytes, so it copies the tensor
+       // untouched; the real pass expands embeddings to host F32.
+       if (Measuring()) {
+@@ -637,6 +792,16 @@ struct Uploader {
        if (LfxKeepQ6KHead(t.type, t.cols, is_head, LfxQ6KHead())) {
          return Copy(t);
        }
@@ -248,7 +479,7 @@ index 54c96fc..6ccdcc2 100644
        // A ROCmFP4 table is expanded only in its embedding role: an FP4
        // output head stays packed and runs through the FP4 head readers.
        const bool fp4_embedding =
-@@ -671,7 +753,10 @@ struct Uploader {
+@@ -671,7 +836,10 @@ struct Uploader {
        // copy to read (see PlanDraftHead). The stock sidecar leaves it empty
        // and drafts borrow the trunk head. Upload it by the head gate so a
        // Q6_K/ROCmFP4 head stays quantized exactly like the trunk's.
@@ -261,7 +492,7 @@ index 54c96fc..6ccdcc2 100644
        }
      }
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
-index 02405c5..cab0d4f 100644
+index 02405c5..d7ae210 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
 @@ -250,6 +250,12 @@ WeightType SmallType(GgmlType type) {
@@ -277,7 +508,28 @@ index 02405c5..cab0d4f 100644
  // kVecBatch lives in executor.hpp (the MakePrefillCheckpoint max_tail
  // default names it); kPairTailRows is the pair capture's widened tail.
  
-@@ -1934,6 +1940,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -273,6 +279,20 @@ bool LateCheckpointEnabled() {
+ bool IsDenseKQuant(GgmlType t) {
+   return t == GgmlType::kQ4_K || t == GgmlType::kQ5_K || t == GgmlType::kQ6_K;
+ }
++// FACTHHORIUM: dense rows the vendored mmvq/mmq read like Q4_K/Q5_K
++// (GSQ-RCO stores attention and ssm_out projections as IQ4_XS too).
++bool IsDenseVecQuant(GgmlType t) {
++  return t == GgmlType::kQ4_K || t == GgmlType::kQ5_K ||
++         t == GgmlType::kIQ4_XS;
++}
++
++// FACTHHORIUM: GSQ-RCO routed-expert i-quants with mmq tiles
++// (qfn_mmq_iquant_moe_raw). IQ1_M arrives repacked to Q6_K.
++bool IsExpertIQuant(GgmlType t) {
++  return t == GgmlType::kIQ1_S || t == GgmlType::kIQ2_XXS ||
++         t == GgmlType::kIQ2_XS || t == GgmlType::kIQ2_S ||
++         t == GgmlType::kIQ3_XXS || t == GgmlType::kIQ3_S;
++}
+ 
+ bool IsFp4(GgmlType t) {
+   return t == GgmlType::kQ4_0_ROCMFP4 || t == GgmlType::kQ4_0_ROCMFP4_FAST;
+@@ -1934,6 +1954,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
    s->attention_.resize(c.num_layers);
    auto& a = s->allocations_;
    const std::size_t kv_row = c.AttentionKvDim();
@@ -286,7 +538,7 @@ index 02405c5..cab0d4f 100644
    const std::size_t conv_elems =
        static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
    const std::size_t state_elems = static_cast<std::size_t>(c.ssm_num_v_heads) *
-@@ -1946,11 +1954,12 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -1946,11 +1968,12 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
        l.state = Alloc<float>(a, state_elems, error_msg, &s->allocated_bytes_);
      } else {
        auto& at = s->attention_[il];
@@ -301,7 +553,7 @@ index 02405c5..cab0d4f 100644
                          error_msg, &s->allocated_bytes_);
        at.index_k = Alloc<float>(
            a, static_cast<std::size_t>(s->index_capacity_) * c.indexer_head_dim,
-@@ -1973,10 +1982,10 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -1973,10 +1996,10 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
          a, static_cast<std::size_t>(options_.max_speculative) * c.HcDim(),
          error_msg, &s->allocated_bytes_);
      s->mtp_.k_cache =
@@ -314,7 +566,7 @@ index 02405c5..cab0d4f 100644
                        error_msg, &s->allocated_bytes_);
      s->mtp_.index_k =
          Alloc<float>(a, std::size_t{s->index_capacity_} * c.indexer_head_dim,
-@@ -2140,8 +2149,9 @@ std::size_t Executor::SessionBytes(
+@@ -2140,8 +2163,9 @@ std::size_t Executor::SessionBytes(
        std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
    const std::size_t ple =
        c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
@@ -325,7 +577,26 @@ index 02405c5..cab0d4f 100644
    const std::size_t index =
        std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
            c.indexer_head_dim * sizeof(float) +
-@@ -3325,6 +3335,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
+@@ -2317,7 +2341,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
+     }
+     return true;
+   }
+-  if (IsDenseKQuant(w.type) && w.type != GgmlType::kQ6_K && q.data != nullptr &&
++  if (IsDenseVecQuant(w.type) && q.data != nullptr &&
+       w.experts == 1 && w.cols == q.k && q.n > 0 && q.n <= kVecBatch &&
+       w.cols % 256 == 0) {
+     if (qfn_mmq_kquant_dense_vec_preq(static_cast<int>(w.type), w.data, q.data,
+@@ -2647,8 +2671,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
+   }
+   // Qwen4 Q4_K_M dense Q4_K/Q5_K projections: the vendored mmvq kernel on
+   // narrow batches, mmq tiles on wide ones.
+-  if ((w.type == GgmlType::kQ4_K || w.type == GgmlType::kQ5_K) &&
+-      w.experts == 1 && w.cols % 256 == 0) {
++  if (IsDenseVecQuant(w.type) && w.experts == 1 && w.cols % 256 == 0) {
+     if (n_tokens == 0) {
+       return true;
+     }
+@@ -3325,6 +3348,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
        case GgmlType::kQ6_K:  // Qwen4 Q4_K_M down experts
          rc = qfn_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
@@ -336,7 +607,37 @@ index 02405c5..cab0d4f 100644
        case GgmlType::kQ5_1:
          rc = qfn_mmq_q5_1_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
-@@ -4116,6 +4130,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
+@@ -3332,6 +3359,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
+         rc = qfn_mmq_q8_0_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
+         break;
+       default:
++        if (IsExpertIQuant(w.type)) {  // FACTHHORIUM: GSQ-RCO experts
++          rc = qfn_mmq_iquant_moe_raw(static_cast<int>(w.type), w.data, x, ids,
++                                      out, M, K, T, E, U, stream_);
++        }
+         break;
+     }
+   }
+@@ -3348,9 +3379,17 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
+                             std::string* error_msg) const {
+   const bool same_shape = a.type == b.type && a.rows == b.rows &&
+                           a.cols == b.cols && a.experts == b.experts;
++  // FACTHHORIUM: i-quant gate/up pairs (GSQ-RCO, UD-IQ4_XS) take the gated
++  // route too, unless FACTHHORIUM_IQ_GATED=0.
++  static const bool iq_gated = [] {
++    const char* v = std::getenv("FACTHHORIUM_IQ_GATED");
++    return v == nullptr || v[0] != '0';
++  }();
++  const bool iq_pair = iq_gated && (IsExpertIQuant(a.type) ||
++                                    a.type == GgmlType::kIQ4_XS);
+   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
+       (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
+-       a.type == GgmlType::kQ8_0)) {
++       a.type == GgmlType::kQ8_0 || iq_pair)) {
+     // The shared expert quantized the same rows (or their producer did).
+     const void* ready = ReadyQ8(x, n_tokens, a.cols);
+     if ((ready != nullptr
+@@ -4116,6 +4155,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
          !projections_ready && n_tokens >= kWidePrefillRows &&
          n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
          !FnInt4Applies(l.attn_qkv, n_tokens) && l.attn_qkv.rows == 13312 &&
@@ -344,7 +645,7 @@ index 02405c5..cab0d4f 100644
          l.attn_qkv.cols == 2560 && c.num_heads == 24 && c.num_kv_heads == 2 &&
          c.head_dim == 256 && c.rotary_dim == 64;
      if (fused_projection) {
-@@ -5190,7 +5205,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
+@@ -5190,7 +5230,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                 "token upload", error_msg)) {
        return false;
      }
@@ -353,7 +654,7 @@ index 02405c5..cab0d4f 100644
                  s_.tokens, s_.res, n, c.hidden_size, c.hc_count, stream_);
      session.vision_input_.Inject(s_.res, start_pos, n, c.hidden_size,
                                   c.hc_count, stream_);
-@@ -5520,7 +5535,11 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
+@@ -5520,7 +5560,11 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
    h.full_attention_interval = c.full_attention_interval;
    h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();
    h.state_elems = c.ssm_num_v_heads * c.ssm_head_dim * c.ssm_head_dim;
@@ -366,7 +667,7 @@ index 02405c5..cab0d4f 100644
    h.indexer_head_dim = c.indexer_head_dim;
    h.compress_ratio = c.compress_ratio;
    h.hc_dim = c.HcDim();
-@@ -6394,7 +6413,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
+@@ -6394,7 +6438,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
    }
    EmbedTokens(model_->mtp_token_embd().empty() ? model_->token_embd().data
                                                 : model_->mtp_token_embd().data,
@@ -375,12 +676,34 @@ index 02405c5..cab0d4f 100644
                              ? model_->token_embd().type
                              : model_->mtp_token_embd().type),
                s_.tokens, s_.mtp_embd, n, c.hidden_size, 1, stream_);
-@@ -6628,6 +6647,9 @@ std::size_t DevBytes(const DeviceTensor& t) {
+@@ -6628,6 +6672,31 @@ std::size_t DevBytes(const DeviceTensor& t) {
      case GgmlType::kQ6_K:
        row = static_cast<std::size_t>(t.cols / 256) * 210;
        break;
 +    case GgmlType::kIQ4_XS:  // FACTHHORIUM
 +      row = static_cast<std::size_t>(t.cols / 256) * 136;
++      break;
++    // FACTHHORIUM: GSQ-RCO's routed i-quants (ggml block bytes per 256).
++    case GgmlType::kIQ1_S:
++      row = static_cast<std::size_t>(t.cols / 256) * 50;
++      break;
++    case GgmlType::kIQ1_M:
++      row = static_cast<std::size_t>(t.cols / 256) * 56;
++      break;
++    case GgmlType::kIQ2_XXS:
++      row = static_cast<std::size_t>(t.cols / 256) * 66;
++      break;
++    case GgmlType::kIQ2_XS:
++      row = static_cast<std::size_t>(t.cols / 256) * 74;
++      break;
++    case GgmlType::kIQ2_S:
++      row = static_cast<std::size_t>(t.cols / 256) * 82;
++      break;
++    case GgmlType::kIQ3_XXS:
++      row = static_cast<std::size_t>(t.cols / 256) * 98;
++      break;
++    case GgmlType::kIQ3_S:
++      row = static_cast<std::size_t>(t.cols / 256) * 110;
 +      break;
      case GgmlType::kQ4_0_ROCMFP4:
        row = static_cast<std::size_t>(t.cols / 32) * 18;
@@ -912,26 +1235,173 @@ index 1a85b21..d2e9322 100644
  /// cache[(start_pos + t)][row_dim].
  void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp
-index 4b9faab..02b7d9c 100644
+index 4b9faab..d11d1c7 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp
-@@ -278,6 +278,7 @@ static constexpr __device__ vec_dot_q_hip_t get_vec_dot_q_hip(ggml_type type) {
+@@ -278,6 +278,15 @@ static constexpr __device__ vec_dot_q_hip_t get_vec_dot_q_hip(ggml_type type) {
          case GGML_TYPE_Q4_K:    return vec_dot_q4_K_q8_1;
          case GGML_TYPE_Q5_K:    return vec_dot_q5_K_q8_1;
          case GGML_TYPE_Q6_K:    return vec_dot_q6_K_q8_1;
 +        case GGML_TYPE_IQ4_XS:  return vec_dot_iq4_xs_q8_1;  // FACTHHORIUM
++        // FACTHHORIUM: GSQ-RCO's routed i-quants (upstream vec_dot kernels).
++        case GGML_TYPE_IQ1_S:   return vec_dot_iq1_s_q8_1;
++        case GGML_TYPE_IQ1_M:   return vec_dot_iq1_m_q8_1;
++        case GGML_TYPE_IQ2_XXS: return vec_dot_iq2_xxs_q8_1;
++        case GGML_TYPE_IQ2_XS:  return vec_dot_iq2_xs_q8_1;
++        case GGML_TYPE_IQ2_S:   return vec_dot_iq2_s_q8_1;
++        case GGML_TYPE_IQ3_XXS: return vec_dot_iq3_xxs_q8_1;
++        case GGML_TYPE_IQ3_S:   return vec_dot_iq3_s_q8_1;
          default:                return nullptr;
      }
  }
-@@ -289,6 +290,7 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
+@@ -289,11 +298,23 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
          case GGML_TYPE_Q4_K:    return VDR_Q4_K_Q8_1_MMVQ;
          case GGML_TYPE_Q5_K:    return VDR_Q5_K_Q8_1_MMVQ;
          case GGML_TYPE_Q6_K:    return VDR_Q6_K_Q8_1_MMVQ;
 +        case GGML_TYPE_IQ4_XS:  return VDR_IQ4_XS_Q8_1_MMVQ;  // FACTHHORIUM
++        case GGML_TYPE_IQ1_S:   return VDR_IQ1_S_Q8_1_MMVQ;
++        case GGML_TYPE_IQ1_M:   return VDR_IQ1_M_Q8_1_MMVQ;
++        case GGML_TYPE_IQ2_XXS: return VDR_IQ2_XXS_Q8_1_MMVQ;
++        case GGML_TYPE_IQ2_XS:  return VDR_IQ2_XS_Q8_1_MMVQ;
++        case GGML_TYPE_IQ2_S:   return VDR_IQ2_S_Q8_1_MMVQ;
++        case GGML_TYPE_IQ3_XXS: return VDR_IQ3_XXS_Q8_1_MMVQ;
++        case GGML_TYPE_IQ3_S:   return VDR_IQ3_S_Q8_1_MMVQ;
          default:                return 1;
      }
  }
-@@ -956,6 +958,11 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
+ 
+-template<ggml_type type, int c_rows_per_block, bool gated = false>
++// FACTHHORIUM: c_split = 2 runs two half-waves on separate rows, for rows a
++// half-wave covers (the 512-wide i-quant down projections: two 256-value
++// blocks at 8 lanes each would leave half of a 32-lane wave idle).
++template<ggml_type type, int c_rows_per_block, bool gated = false,
++         int c_split = 1>
+ __launch_bounds__(mmvq_moe_max_batch(type) * (gated ? 64 : 32),
+                   1) static __global__
+     void mul_mat_vec_q_moe(const void* __restrict__ weights,
+@@ -315,13 +336,17 @@ __launch_bounds__(mmvq_moe_max_batch(type) * (gated ? 64 : 32),
+ 
+   constexpr vec_dot_q_hip_t vec_dot_q_hip = get_vec_dot_q_hip(type);
+ 
++  static_assert(c_split == 1 || !gated, "split rows are plain projections");
++  constexpr int lanes = warp_size / c_split;
++  const int lane = c_split > 1 ? int(threadIdx.x) % lanes : int(threadIdx.x);
++  const int sub = c_split > 1 ? int(threadIdx.x) / lanes : 0;
+   const bool is_up = gated && threadIdx.y != 0;
+   const uint32_t token_idx =
+       gated ? 0 : blockIdx.z * blockDim.y + threadIdx.y;
+   const void* vx = is_up ? up_weights : weights;
+-  const int row0 = c_rows_per_block * blockIdx.x;
++  const int row0 = c_rows_per_block * (blockIdx.x * c_split + sub);
+   const int blocks_per_row_x = ncols_x / qk;
+-  constexpr int blocks_per_iter = vdr * warp_size / qi;
++  constexpr int blocks_per_iter = vdr * lanes / qi;
+ 
+   const uint32_t channel_dst = blockIdx.y;
+ 
+@@ -351,9 +376,9 @@ __launch_bounds__(mmvq_moe_max_batch(type) * (gated ? 64 : 32),
+     // partial sum for each thread
+     float tmp[c_rows_per_block] = {0.0f};
+ 
+-    for (int kbx = threadIdx.x / (qi/vdr); !invalid_id && kbx < blocks_per_row_x; kbx += blocks_per_iter) {
++    for (int kbx = lane / (qi/vdr); !invalid_id && kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+         const int kby = kbx * (qk/QK8_1);
+-        const int kqs = vdr * (threadIdx.x % (qi/vdr));
++        const int kqs = vdr * (lane % (qi/vdr));
+ 
+ #pragma unroll
+         for (int i = 0; i < c_rows_per_block; ++i) {
+@@ -364,7 +389,7 @@ __launch_bounds__(mmvq_moe_max_batch(type) * (gated ? 64 : 32),
+     // Warp-level reduction only - no shared memory needed
+ #pragma unroll
+     for (int i = 0; i < c_rows_per_block; ++i) {
+-        tmp[i] = warp_reduce_sum<warp_size>(tmp[i]);
++        tmp[i] = warp_reduce_sum<lanes>(tmp[i]);
+     }
+ 
+     if constexpr (gated) {
+@@ -388,9 +413,10 @@ __launch_bounds__(mmvq_moe_max_batch(type) * (gated ? 64 : 32),
+     }
+ 
+     // Write results
+-    if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+-        const float value = tmp[threadIdx.x];
+-        dst[channel_dst*stride_channel_dst + dst_token*stride_col_dst + row0 + threadIdx.x] =
++    if (lane < c_rows_per_block &&
++        ((c_rows_per_block == 1 && c_split == 1) || uint32_t(row0 + lane) < nrows_x)) {
++        const float value = tmp[lane];
++        dst[channel_dst*stride_channel_dst + dst_token*stride_col_dst + row0 + lane] =
+             isfinite(value) ? value : 0.0f;
+     }
+ }
+@@ -885,7 +911,7 @@ void mul_mat_vec_q6_K_dispatch(const void* weights, const block_q8_1* input,
+   }
+ }
+ 
+-template<ggml_type type, int rows_per_wave = 2>
++template<ggml_type type, int rows_per_wave = 2, int split = 1>
+ static void launch_moe(const void* weights, const block_q8_1* input,
+                        const int32_t* ids, float* output, int k, int rows,
+                        int tokens, int experts_used, int input_stride,
+@@ -895,8 +921,9 @@ static void launch_moe(const void* weights, const block_q8_1* input,
+   GGML_ASSERT(tokens > 0);
+   const int block_tokens = std::min(tokens, mmvq_moe_max_batch(type));
+   const int row_stride = k / ggml_blck_size(type);
+-  mul_mat_vec_q_moe<type, rows_per_wave>
+-      <<<dim3((rows + rows_per_wave - 1) / rows_per_wave, experts_used,
++  constexpr int rows_per_block = rows_per_wave * split;
++  mul_mat_vec_q_moe<type, rows_per_wave, false, split>
++      <<<dim3((rows + rows_per_block - 1) / rows_per_block, experts_used,
+               (tokens + block_tokens - 1) / block_tokens),
+          dim3(32, block_tokens), 0, stream>>>(
+           weights, input, ids, output, k, rows, row_stride, input_stride,
+@@ -904,6 +931,45 @@ static void launch_moe(const void* weights, const block_q8_1* input,
+           nullptr, dst_slots);
+ }
+ 
++// FACTHHORIUM: launch knobs for the i-quant expert GEMV (read once).
++static int iq_env(const char* name, int fallback) {
++  const char* v = std::getenv(name);
++  return v != nullptr && v[0] != '\0' ? std::atoi(v) : fallback;
++}
++static bool iq_split_on() {
++  static const bool on = iq_env("FACTHHORIUM_IQ_SPLIT", 1) != 0;
++  return on;
++}
++static int iq_rows() {
++  static const int rows = iq_env("FACTHHORIUM_IQ_ROWS", 2) == 4 ? 4 : 2;
++  return rows;
++}
++
++template<ggml_type type>
++static void launch_iq_moe(const void* weights, const block_q8_1* input,
++                          const int32_t* ids, float* output, int k, int rows,
++                          int tokens, int experts_used, int input_stride,
++                          hipStream_t stream) {
++  constexpr int qi = ggml_hip_type_traits<type>::qi;
++  constexpr int vdr = get_vdr_mmvq(type);
++  const bool split =
++      iq_split_on() && (k / ggml_blck_size(type)) * (qi / vdr) <= 16;
++  if (iq_rows() == 4) {
++    if (split)
++      launch_moe<type, 4, 2>(weights, input, ids, output, k, rows, tokens,
++                             experts_used, input_stride, stream);
++    else
++      launch_moe<type, 4>(weights, input, ids, output, k, rows, tokens,
++                          experts_used, input_stride, stream);
++  } else if (split) {
++    launch_moe<type, 2, 2>(weights, input, ids, output, k, rows, tokens,
++                           experts_used, input_stride, stream);
++  } else {
++    launch_moe<type, 2>(weights, input, ids, output, k, rows, tokens,
++                        experts_used, input_stride, stream);
++  }
++}
++
+ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
+                              const block_q8_1* input, const int32_t* ids, float* output,
+                              int k, int rows, int tokens, int experts_used,
+@@ -956,6 +1022,27 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
              launch_moe<GGML_TYPE_Q6_K>(weights, input, ids, output, k, rows, tokens,
                                            experts_used, input_stride, stream);
              break;
@@ -940,14 +1410,77 @@ index 4b9faab..02b7d9c 100644
 +            launch_moe<GGML_TYPE_IQ4_XS>(weights, input, ids, output, k, rows, tokens,
 +                                            experts_used, input_stride, stream);
 +            break;
++        // FACTHHORIUM: GSQ-RCO's routed i-quants. Rows a half-wave covers
++        // run two to a wave (FACTHHORIUM_IQ_SPLIT=0 turns that off);
++        // FACTHHORIUM_IQ_ROWS=4 gives each wave four rows instead of two.
++#define QFN_IQ_MOE(T)                                                          \
++        case T:                                                                \
++            launch_iq_moe<T>(weights, input, ids, output, k, rows, tokens,     \
++                             experts_used, input_stride, stream);              \
++            break;
++        QFN_IQ_MOE(GGML_TYPE_IQ1_S)
++        QFN_IQ_MOE(GGML_TYPE_IQ1_M)
++        QFN_IQ_MOE(GGML_TYPE_IQ2_XXS)
++        QFN_IQ_MOE(GGML_TYPE_IQ2_XS)
++        QFN_IQ_MOE(GGML_TYPE_IQ2_S)
++        QFN_IQ_MOE(GGML_TYPE_IQ3_XXS)
++        QFN_IQ_MOE(GGML_TYPE_IQ3_S)
++#undef QFN_IQ_MOE
          default: GGML_ABORT("unsupported vector weight format");
      }
  }
+@@ -981,6 +1068,23 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
+     group_moe_slots<<<1, (anchors + 31) / 32 * 32, 0, stream>>>(
+         ids, groups, tokens, experts_used,
+         type == GGML_TYPE_Q4_K && tokens >= 3);
++    // FACTHHORIUM: GSQ-RCO / UD-IQ4_XS gate/up i-quants share the grouped
++    // route (each expert's rows read once for every token that routes to it).
++#define QFN_IQ_GROUPED(T)                                                      \
++    if (type == T) {                                                           \
++      launch_moe_grouped<T>(gate, up, input, groups, output, k, rows, tokens,  \
++                            experts_used, input_stride, stream);               \
++      return;                                                                  \
++    }
++    QFN_IQ_GROUPED(GGML_TYPE_IQ1_S)
++    QFN_IQ_GROUPED(GGML_TYPE_IQ1_M)
++    QFN_IQ_GROUPED(GGML_TYPE_IQ2_XXS)
++    QFN_IQ_GROUPED(GGML_TYPE_IQ2_XS)
++    QFN_IQ_GROUPED(GGML_TYPE_IQ2_S)
++    QFN_IQ_GROUPED(GGML_TYPE_IQ3_XXS)
++    QFN_IQ_GROUPED(GGML_TYPE_IQ3_S)
++    QFN_IQ_GROUPED(GGML_TYPE_IQ4_XS)
++#undef QFN_IQ_GROUPED
+     if (type == GGML_TYPE_Q4_K) {
+       launch_moe_grouped<GGML_TYPE_Q4_K>(gate, up, input, groups, output, k,
+                                          rows, tokens, experts_used,
+@@ -1004,6 +1108,22 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
+   const int row_stride = k / ggml_blck_size(type);
+   const dim3 grid((rows + 1) / 2, experts_used);
+   const dim3 block(32, 2);
++#define QFN_IQ_GATED1(T)                                                       \
++  if (type == T) {                                                             \
++    mul_mat_vec_q_moe<T, 2, true><<<grid, block, 0, stream>>>(                 \
++        gate, input, ids, output, k, rows, row_stride, input_stride,           \
++        rows * experts_used, rows * row_stride, rows, 1, experts_used, up);    \
++    return;                                                                    \
++  }
++  QFN_IQ_GATED1(GGML_TYPE_IQ1_S)
++  QFN_IQ_GATED1(GGML_TYPE_IQ1_M)
++  QFN_IQ_GATED1(GGML_TYPE_IQ2_XXS)
++  QFN_IQ_GATED1(GGML_TYPE_IQ2_XS)
++  QFN_IQ_GATED1(GGML_TYPE_IQ2_S)
++  QFN_IQ_GATED1(GGML_TYPE_IQ3_XXS)
++  QFN_IQ_GATED1(GGML_TYPE_IQ3_S)
++  QFN_IQ_GATED1(GGML_TYPE_IQ4_XS)
++#undef QFN_IQ_GATED1
+   if (type == GGML_TYPE_Q4_K) {
+     mul_mat_vec_q_moe<GGML_TYPE_Q4_K, 2, true><<<grid, block, 0, stream>>>(
+         gate, input, ids, output, k, rows, row_stride, input_stride,
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h
-index 6e8d631..76c42d2 100644
+index 6e8d631..98e65a4 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h
 +++ b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h
-@@ -123,4 +123,10 @@ int qfn_mmq_q6_K_moe_raw(
+@@ -123,4 +123,23 @@ int qfn_mmq_q6_K_moe_raw(
      int M, int K, int n_tokens, int n_experts, int n_expert_used,
      hipStream_t stream);
  
@@ -957,24 +1490,61 @@ index 6e8d631..76c42d2 100644
 +    int M, int K, int n_tokens, int n_experts, int n_expert_used,
 +    hipStream_t stream);
 +
++// FACTHHORIUM: GSQ-RCO routed experts (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S,
++// IQ3_XXS, IQ3_S, IQ4_XS) on wide batches.
++int qfn_mmq_iquant_moe_raw(
++    int weight_type, const void * W, const float * X_f32, const int32_t * ids,
++    float * out, int M, int K, int n_tokens, int n_experts, int n_expert_used,
++    hipStream_t stream);
++
++// FACTHHORIUM: exact IQ1_M -> Q6_K repack of n_blocks 256-value blocks
++// (device pointers). With check set, returns the count of values whose
++// decoded Q6_K differs from the IQ1_M value (0 = exact); <0 on failure.
++int64_t qfn_repack_iq1_m_q6_K(const void * src, void * dst, int64_t n_blocks,
++                              int check, hipStream_t stream);
++
  }
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.hip.cpp
-index 80ff92e..c2ebe03 100644
+index 80ff92e..b8b913c 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.hip.cpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.hip.cpp
-@@ -392,9 +392,10 @@ static int moe_vector_projection(int weight_type, const void* W,
+@@ -222,6 +222,8 @@ extern "C" int qfn_mmq_kquant_dense(int weight_type, const void* W,
+             return qfn_mmq_dense_impl<GGML_TYPE_Q5_K>(tag, W, X, out, M, N, K, stream);
+         case GGML_TYPE_Q6_K:
+             return qfn_mmq_dense_impl<GGML_TYPE_Q6_K>(tag, W, X, out, M, N, K, stream);
++        case GGML_TYPE_IQ4_XS:  // FACTHHORIUM: GSQ-RCO attention / ssm_out
++            return qfn_mmq_dense_impl<GGML_TYPE_IQ4_XS>(tag, W, X, out, M, N, K, stream);
+         default:
+             fprintf(stderr, "%s: unsupported weight type %d\n", tag, weight_type);
+             return -1;
+@@ -392,9 +394,15 @@ static int moe_vector_projection(int weight_type, const void* W,
                                   const void* X_q8 = nullptr) {
    constexpr const char* tag = "qfn_mmq_moe_vec";
    const auto type = static_cast<ggml_type>(weight_type);
-+  // FACTHHORIUM: IQ4_XS takes the plain (ungated) vector route.
++  // FACTHHORIUM: IQ4_XS and GSQ-RCO's i-quants: plain and gated vector
++  // routes.
++  const bool iquant = type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ1_S ||
++                      type == GGML_TYPE_IQ1_M || type == GGML_TYPE_IQ2_XXS ||
++                      type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S ||
++                      type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
    if (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
        type != GGML_TYPE_Q5_1 && type != GGML_TYPE_Q8_0 &&
 -      type != GGML_TYPE_Q6_K) {
-+      type != GGML_TYPE_Q6_K && type != GGML_TYPE_IQ4_XS) {
++      type != GGML_TYPE_Q6_K && !iquant) {
      fprintf(stderr, "%s: unsupported weight type %d\n", tag, weight_type);
      return -1;
    }
-@@ -622,6 +623,16 @@ extern "C" int qfn_mmq_q6_K_moe_raw(
+@@ -424,7 +432,8 @@ static int moe_vector_projection(int weight_type, const void* W,
+                                  : MMVQ_MAX_BATCH_SIZE;
+   if (gated && (n_tokens > max_gated_rows || n_expert_used > 32 ||
+                 (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
+-                 type != GGML_TYPE_Q8_0 && type != GGML_TYPE_Q6_K))) {
++                 type != GGML_TYPE_Q8_0 && type != GGML_TYPE_Q6_K &&
++                 !iquant))) {
+     fprintf(stderr,
+             "%s: gated vector exceeds its format's row or expert limit\n",
+             tag);
+@@ -622,6 +631,154 @@ extern "C" int qfn_mmq_q6_K_moe_raw(
                                              nullptr, nullptr);
  }
  
@@ -988,16 +1558,265 @@ index 80ff92e..c2ebe03 100644
 +                                              nullptr, nullptr);
 +}
 +
++// FACTHHORIUM: GSQ-RCO routed experts on wide batches. The mmq tiles of each
++// type are instantiated in their own file (qfn_mmq_<type>.hip.cpp). IQ1_M has
++// no tiles upstream: the upload repacks it to Q6_K (qfn_repack_iq1_m_q6_K).
++extern "C" int qfn_mmq_iquant_moe_raw(
++        int weight_type, const void * W, const float * X, const int32_t * ids,
++        float * out, int M, int K, int n_tokens, int n_experts,
++        int n_expert_used, hipStream_t stream) {
++    constexpr const char * tag = "qfn_mmq_iquant_moe_raw";
++#define QFN_IQ_CASE(T)                                                          \
++    case T:                                                                     \
++        return qfn_mmq_moe_impl<T>(tag, W, X, ids, out, M, K, n_tokens,         \
++                                   n_experts, n_expert_used, stream, nullptr,   \
++                                   nullptr);
++    switch (static_cast<ggml_type>(weight_type)) {
++        QFN_IQ_CASE(GGML_TYPE_IQ1_S)
++        QFN_IQ_CASE(GGML_TYPE_IQ2_XXS)
++        QFN_IQ_CASE(GGML_TYPE_IQ2_XS)
++        QFN_IQ_CASE(GGML_TYPE_IQ2_S)
++        QFN_IQ_CASE(GGML_TYPE_IQ3_XXS)
++        QFN_IQ_CASE(GGML_TYPE_IQ3_S)
++        QFN_IQ_CASE(GGML_TYPE_IQ4_XS)
++        default:
++            fprintf(stderr, "%s: unsupported weight type %d\n", tag, weight_type);
++            return -1;
++    }
++#undef QFN_IQ_CASE
++}
++
++// FACTHHORIUM: IQ1_M -> Q6_K, exactly. An IQ1_M value is
++// d * (2s+1) * (g + delta) with g in {-1, 0, 1} (iq1s grid), delta = +-1/8
++// per 8 values and a 3-bit s per 16 values, i.e. (d/8) * (2s+1) * v with
++// v = 8g +- 1 in {-9, -7, -1, 1, 7, 9}. Q6_K stores d' * sc * q with a
++// 6-bit q - 32 and an int8 scale per 16 values: d' = d/8, sc = 2s+1,
++// q = v + 32. One thread per 256-value block.
++static __device__ __forceinline__ int qfn_iq1_m_value(const block_iq1_m & x,
++                                                      int i, int * scale) {
++    const int ib = i / 32, il = (i % 32) / 8, j = i % 8;
++    const uint16_t * sc = (const uint16_t *) x.scales;
++    const int ib16 = 2 * ib + il / 2;
++    *scale = 2 * ((sc[ib16 / 4] >> 3 * (ib16 % 4)) & 0x7) + 1;
++    const uint8_t h = x.qh[2 * ib + il / 2];
++    const uint32_t grid =
++        iq1s_grid_gpu[x.qs[4 * ib + il] | (((h >> 4 * (il % 2)) & 7) << 8)];
++    const int q = j < 4 ? (grid >> (8 * j)) & 0xF : (grid >> (8 * (j - 4) + 4)) & 0xF;
++    return 8 * q - ((h & (0x08 << 4 * (il % 2))) ? 9 : 7);
++}
++
++static __device__ __forceinline__ float qfn_iq1_m_d(const block_iq1_m & x) {
++    const uint16_t * sc = (const uint16_t *) x.scales;
++    const uint16_t bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) |
++                          ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
++    return __half2float(__ushort_as_half(bits));
++}
++
++static __global__ void qfn_repack_iq1_m_q6_K_kernel(
++        const block_iq1_m * __restrict__ src, block_q6_K * __restrict__ dst,
++        int64_t n_blocks, unsigned int * __restrict__ mismatches) {
++    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (b >= n_blocks) {
++        return;
++    }
++    const block_iq1_m & x = src[b];
++    block_q6_K & y = dst[b];
++    uint8_t ql[QK_K / 2] = {};
++    uint8_t qh[QK_K / 4] = {};
++    int8_t scales[QK_K / 16];
++    for (int i = 0; i < QK_K; ++i) {
++        int scale = 0;
++        const int q6 = qfn_iq1_m_value(x, i, &scale) + 32;
++        scales[i / 16] = (int8_t) scale;
++        // ggml's Q6_K order: 128-value halves; in each, quarters of 32 share
++        // ql bytes (low nibble: quarters 0/1, high: 2/3) and one qh byte.
++        const int n = i / 128, quarter = (i % 128) / 32, l = i % 32;
++        ql[n * 64 + l + (quarter & 1) * 32] |=
++            (uint8_t) ((q6 & 0xF) << (quarter < 2 ? 0 : 4));
++        qh[n * 32 + l] |= (uint8_t) (((q6 >> 4) & 3) << (2 * quarter));
++    }
++    const float d = qfn_iq1_m_d(x);
++    for (int k = 0; k < QK_K / 2; ++k) y.ql[k] = ql[k];
++    for (int k = 0; k < QK_K / 4; ++k) y.qh[k] = qh[k];
++    for (int k = 0; k < QK_K / 16; ++k) y.scales[k] = scales[k];
++    y.d = __float2half(d * 0.125f);
++    if (mismatches == nullptr) {
++        return;
++    }
++    // Check: decode both blocks the reference way and compare every value.
++    const float d6 = __half2float(y.d);
++    unsigned int bad = 0;
++    for (int i = 0; i < QK_K; ++i) {
++        int scale = 0;
++        const int v = qfn_iq1_m_value(x, i, &scale);
++        const float want = d * scale * ((float) v * 0.125f);
++        const int n = i / 128, quarter = (i % 128) / 32, l = i % 32;
++        const uint8_t lo = y.ql[n * 64 + l + (quarter & 1) * 32];
++        const int q = ((quarter < 2 ? lo : lo >> 4) & 0xF) |
++                      (((y.qh[n * 32 + l] >> (2 * quarter)) & 3) << 4);
++        const float got = d6 * y.scales[i / 16] * (float) (q - 32);
++        bad += got != want;
++    }
++    if (bad) {
++        atomicAdd(mismatches, bad);
++    }
++}
++
++// Returns the number of values that differ when check is set (0 when the
++// repack is exact), 0 otherwise, or a negative value on a launch failure.
++extern "C" int64_t qfn_repack_iq1_m_q6_K(const void * src, void * dst,
++                                         int64_t n_blocks, int check,
++                                         hipStream_t stream) {
++    if (!src || !dst || n_blocks <= 0) {
++        return -1;
++    }
++    unsigned int * counter = nullptr;
++    if (check && (hipMalloc(&counter, sizeof(unsigned int)) != hipSuccess ||
++                  hipMemsetAsync(counter, 0, sizeof(unsigned int), stream) != hipSuccess)) {
++        return -2;
++    }
++    constexpr int threads = 64;
++    const int64_t grid = (n_blocks + threads - 1) / threads;
++    qfn_repack_iq1_m_q6_K_kernel<<<(unsigned int) grid, threads, 0, stream>>>(
++        (const block_iq1_m *) src, (block_q6_K *) dst, n_blocks, counter);
++    if (hipGetLastError() != hipSuccess || hipStreamSynchronize(stream) != hipSuccess) {
++        if (counter) hipFree(counter);
++        return -3;
++    }
++    int64_t result = 0;
++    if (counter) {
++        unsigned int host = 0;
++        if (hipMemcpy(&host, counter, sizeof(host), hipMemcpyDeviceToHost) != hipSuccess) {
++            result = -4;
++        } else {
++            result = host;
++        }
++        hipFree(counter);
++    }
++    return result;
++}
++
  extern "C" int qfn_mmq_q4_K_moe_pair_unique(
      const void * W_a, const void * W_b, const float * X, const int32_t * ids,
      float * out_a, float * out_b, int M, int K, int n_tokens, int n_experts,
-@@ -961,4 +972,6 @@ template void mul_mat_q_case<GGML_TYPE_Q5_K>(
+@@ -914,7 +1071,7 @@ extern "C" int qfn_mmq_kquant_dense_vec_preq(int weight_type, const void* W,
+   if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 ||
+       N > MMVQ_MAX_BATCH_SIZE || K <= 0 || K % QK_K != 0 ||
+       (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
+-       type != GGML_TYPE_Q6_K) ||
++       type != GGML_TYPE_Q6_K && type != GGML_TYPE_IQ4_XS) ||
+       g_zero_ids == nullptr) {
+     fprintf(stderr,
+             "qfn_mmq_kquant_dense_vec_preq: bad arguments type=%d M=%d N=%d "
+@@ -961,4 +1118,6 @@ template void mul_mat_q_case<GGML_TYPE_Q5_K>(
      ggml_backend_hip_context&, const mmq_args&, hipStream_t);
  template void mul_mat_q_case<GGML_TYPE_Q6_K>(
      ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 +template void mul_mat_q_case<GGML_TYPE_IQ4_XS>(  // FACTHHORIUM
 +    ggml_backend_hip_context&, const mmq_args&, hipStream_t);
  } // namespace qfn_mmq
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq1_s.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq1_s.hip.cpp
+new file mode 100644
+index 0000000..49031ff
+--- /dev/null
++++ b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq1_s.hip.cpp
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: MIT
++// FACTHHORIUM: the mmq tiles for IQ1_S routed experts (ISTA-DASLab's GSQ-RCO
++// Qwen4 builds pick an i-quant per layer). One type per translation unit, as
++// in llama.cpp's template-instances, so the types compile in parallel.
++#include "qfn_mmq_prelude.h"
++namespace qfn_mmq {
++#include "common.hpp"
++#include "mmq.hpp"
++template void mul_mat_q_case<GGML_TYPE_IQ1_S>(ggml_backend_hip_context&,
++                                              const mmq_args&, hipStream_t);
++}  // namespace qfn_mmq
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq2_s.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq2_s.hip.cpp
+new file mode 100644
+index 0000000..5221275
+--- /dev/null
++++ b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq2_s.hip.cpp
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: MIT
++// FACTHHORIUM: the mmq tiles for IQ2_S routed experts (ISTA-DASLab's GSQ-RCO
++// Qwen4 builds pick an i-quant per layer). One type per translation unit, as
++// in llama.cpp's template-instances, so the types compile in parallel.
++#include "qfn_mmq_prelude.h"
++namespace qfn_mmq {
++#include "common.hpp"
++#include "mmq.hpp"
++template void mul_mat_q_case<GGML_TYPE_IQ2_S>(ggml_backend_hip_context&,
++                                              const mmq_args&, hipStream_t);
++}  // namespace qfn_mmq
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq2_xs.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq2_xs.hip.cpp
+new file mode 100644
+index 0000000..ee44c15
+--- /dev/null
++++ b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq2_xs.hip.cpp
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: MIT
++// FACTHHORIUM: the mmq tiles for IQ2_XS routed experts (ISTA-DASLab's GSQ-RCO
++// Qwen4 builds pick an i-quant per layer). One type per translation unit, as
++// in llama.cpp's template-instances, so the types compile in parallel.
++#include "qfn_mmq_prelude.h"
++namespace qfn_mmq {
++#include "common.hpp"
++#include "mmq.hpp"
++template void mul_mat_q_case<GGML_TYPE_IQ2_XS>(ggml_backend_hip_context&,
++                                              const mmq_args&, hipStream_t);
++}  // namespace qfn_mmq
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq2_xxs.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq2_xxs.hip.cpp
+new file mode 100644
+index 0000000..9df8925
+--- /dev/null
++++ b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq2_xxs.hip.cpp
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: MIT
++// FACTHHORIUM: the mmq tiles for IQ2_XXS routed experts (ISTA-DASLab's GSQ-RCO
++// Qwen4 builds pick an i-quant per layer). One type per translation unit, as
++// in llama.cpp's template-instances, so the types compile in parallel.
++#include "qfn_mmq_prelude.h"
++namespace qfn_mmq {
++#include "common.hpp"
++#include "mmq.hpp"
++template void mul_mat_q_case<GGML_TYPE_IQ2_XXS>(ggml_backend_hip_context&,
++                                              const mmq_args&, hipStream_t);
++}  // namespace qfn_mmq
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq3_s.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq3_s.hip.cpp
+new file mode 100644
+index 0000000..a440a44
+--- /dev/null
++++ b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq3_s.hip.cpp
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: MIT
++// FACTHHORIUM: the mmq tiles for IQ3_S routed experts (ISTA-DASLab's GSQ-RCO
++// Qwen4 builds pick an i-quant per layer). One type per translation unit, as
++// in llama.cpp's template-instances, so the types compile in parallel.
++#include "qfn_mmq_prelude.h"
++namespace qfn_mmq {
++#include "common.hpp"
++#include "mmq.hpp"
++template void mul_mat_q_case<GGML_TYPE_IQ3_S>(ggml_backend_hip_context&,
++                                              const mmq_args&, hipStream_t);
++}  // namespace qfn_mmq
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq3_xxs.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq3_xxs.hip.cpp
+new file mode 100644
+index 0000000..d3f0a79
+--- /dev/null
++++ b/src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq_iq3_xxs.hip.cpp
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: MIT
++// FACTHHORIUM: the mmq tiles for IQ3_XXS routed experts (ISTA-DASLab's GSQ-RCO
++// Qwen4 builds pick an i-quant per layer). One type per translation unit, as
++// in llama.cpp's template-instances, so the types compile in parallel.
++#include "qfn_mmq_prelude.h"
++namespace qfn_mmq {
++#include "common.hpp"
++#include "mmq.hpp"
++template void mul_mat_q_case<GGML_TYPE_IQ3_XXS>(ggml_backend_hip_context&,
++                                              const mmq_args&, hipStream_t);
++}  // namespace qfn_mmq
 diff --git a/src/models/qwen38_flash_next/kv_format.hpp b/src/models/qwen38_flash_next/kv_format.hpp
 new file mode 100644
 index 0000000..ab7c6dd
@@ -1039,10 +1858,10 @@ index 0000000..ab7c6dd
 +
 +}  // namespace superroc::models::qwen38_flash_next
 diff --git a/src/models/qwen38_flash_next/weights.cpp b/src/models/qwen38_flash_next/weights.cpp
-index be53f2d..dc61f1a 100644
+index be53f2d..599dc07 100644
 --- a/src/models/qwen38_flash_next/weights.cpp
 +++ b/src/models/qwen38_flash_next/weights.cpp
-@@ -40,6 +40,10 @@ struct Format {
+@@ -40,6 +40,26 @@ struct Format {
        return {256, 176};
      case GgmlType::kQ6_K:
        return {256, 210};
@@ -1050,10 +1869,26 @@ index be53f2d..dc61f1a 100644
 +    // f16 d, u16 scales_h, 4 B scales_l, 128 B qs per 256 values).
 +    case GgmlType::kIQ4_XS:
 +      return {256, 136};
++    // FACTHHORIUM: ISTA-DASLab's GSQ-RCO builds pick each layer's routed
++    // expert type from IQ1_S..IQ3_S (ggml block sizes per 256 values).
++    case GgmlType::kIQ1_S:
++      return {256, 50};
++    case GgmlType::kIQ1_M:
++      return {256, 56};
++    case GgmlType::kIQ2_XXS:
++      return {256, 66};
++    case GgmlType::kIQ2_XS:
++      return {256, 74};
++    case GgmlType::kIQ2_S:
++      return {256, 82};
++    case GgmlType::kIQ3_XXS:
++      return {256, 98};
++    case GgmlType::kIQ3_S:
++      return {256, 110};
      // FLASHNEXT: the ROCmFP4 pair carried by the STRIX_LEAN quantizer --
      // dual per-16-weight UE4M3 scales (18 B) and the single-scale fast form
      // (17 B, deliberately unaligned), both 32 values per block.
-@@ -184,12 +188,15 @@ struct Binder {
+@@ -184,12 +204,15 @@ struct Binder {
      HcMixer m;
      const std::uint64_t hc_dim = c.HcDim();
      m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
@@ -1071,7 +1906,7 @@ index be53f2d..dc61f1a 100644
      if (with_inject) {
        // Qwen4 GGUFs merge the down and inject rows of one mixer.
        Pair(prefix + "_down_inject.weight", prefix + "_down.weight",
-@@ -199,10 +206,13 @@ struct Binder {
+@@ -199,10 +222,13 @@ struct Binder {
        m.down =
            Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, down_types);
      }
@@ -1086,11 +1921,31 @@ index be53f2d..dc61f1a 100644
      return m;
    }
  
-@@ -223,6 +233,7 @@ struct Binder {
+@@ -214,15 +240,26 @@ struct Binder {
+     const std::uint64_t hidden = c.hidden_size;
+     const std::uint64_t hc_dim = c.HcDim();
+     // Qwen4 Q4_K_M files store the dense projections as K-quants.
++    // FACTHHORIUM: GSQ-RCO also stores attention and ssm_out as IQ4_XS.
+     const auto dense = {
+         GgmlType::kQ8_0, GgmlType::kBF16,         GgmlType::kF16,
+         GgmlType::kF32,  GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST,
+-        GgmlType::kQ4_K, GgmlType::kQ5_K,         GgmlType::kQ6_K};
++        GgmlType::kQ4_K, GgmlType::kQ5_K,         GgmlType::kQ6_K,
++        GgmlType::kIQ4_XS};
+     const auto experts = {GgmlType::kQ4_K,
+                           GgmlType::kQ5_K,
                            GgmlType::kQ6_K,
                            GgmlType::kQ5_1,
                            GgmlType::kQ8_0,
 +                          GgmlType::kIQ4_XS,  // FACTHHORIUM: UD-IQ4_XS
++                          // FACTHHORIUM: GSQ-RCO's per-layer i-quants
++                          GgmlType::kIQ1_S,
++                          GgmlType::kIQ1_M,
++                          GgmlType::kIQ2_XXS,
++                          GgmlType::kIQ2_XS,
++                          GgmlType::kIQ2_S,
++                          GgmlType::kIQ3_XXS,
++                          GgmlType::kIQ3_S,
                            GgmlType::kQ4_0_ROCMFP4,
                            GgmlType::kQ4_0_ROCMFP4_FAST};
  

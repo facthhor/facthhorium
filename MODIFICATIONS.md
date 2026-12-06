@@ -34,4 +34,14 @@ In v0.5.1, `FACTHHORIUM_MODEL=qwen4` serves Qwen4-35B-A3B on a second engine. `s
 - accepts the Unsloth chat template's hash as Qwen4's (it differs from the pinned template only inside the `{% generation %}` loss mask, so the rendered text is the same);
 - reads `FACTHHORIUM_CACHE_HEADROOM_MIB` for the text runner's snapshot headroom (4 GiB upstream, which left no cache at all on a 32 GB machine).
 
+In v0.5.2, the patch also reads ISTA-DASLab's GSQ-RCO GGUFs (`FACTHHORIUM_WEIGHTS=gsq-iq3xxs`, the new default), whose search picks a quantization type per tensor:
+
+- the GGUF reader and row sizes know IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS; routed experts in any of those types and IQ3_S decode through the vendored llama.cpp `mmvq` dot products and prefill through `mmq` tiles (one translation unit per type, `qfn_mmq_<type>.hip.cpp`);
+- IQ1_M experts, which have no `mmq` tile, are repacked to Q6_K exactly when they upload: each IQ1_M value is (d / 8) * (2s + 1) * v with v = 8q - 9 or 8q - 7, so Q6_K holds it with d' = d / 8, scale 2s + 1 and q6 = v + 32 (`FACTHHORIUM_REPACK_CHECK=1` decodes both and counts mismatches: none);
+- IQ4_XS dense tensors take the K-quant vector and chunked dense routes;
+- a BF16 token embedding stays BF16 on the device (`FACTHHORIUM_EMBD_Q8=1` stores it as Q8_0: 0.5 GB less, +0.46% wikitext perplexity);
+- in the expert GEMV, rows that half a wave covers (the 512-wide down projections, two 256-value blocks at 8 lanes each) run two to a wave, and i-quant gate/up pairs, IQ4_XS included, take the gated route (one launch with the SwiGLU fused; the grouped kernel for MTP verification batches). `FACTHHORIUM_IQ_SPLIT=0` and `FACTHHORIUM_IQ_GATED=0` restore the v0.5.1 routes; the token-by-token perplexity is bit-identical either way.
+
+`superroc.py` picks the trunk with `FACTHHORIUM_WEIGHTS` (`gsq-iq3xxs` or `ud-iq4xs`) and the default context per weights and KV format, and accepts contexts up to the model's native 1,048,576 tokens.
+
 `server.py` connects to Super ROC over a loopback TCP port instead of Loom's unix socket, rewrites requests to HTTP/1.0 (Super ROC then streams close-delimited SSE, the framing the relay times and frames for Loom), sends Super ROC's HTTP 400 `context_length_exceeded` on in llama.cpp's words so clients compact, answers slot actions with 501 (Super ROC has no slot files and cannot park), and names the engine in the run header (`engine=facthhorium@superroc`). `tests/superroc_relay_check.py` checks these paths and the launch command against a fake engine.

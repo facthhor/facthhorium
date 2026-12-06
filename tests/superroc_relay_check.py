@@ -128,14 +128,23 @@ def settings_checks():
     base = {"FACTHHORIUM_MODEL": "qwen4"}
     s = superroc.read_settings(base)
     check("defaults", (s["kv"], s["context"], s["draft_depth"], s["vision"], s["prefill_chunk"], s["effort"]),
-          ("q8", 225280, 2, "on", 2048, "high"))
+          ("q8", 327680, 2, "on", 2048, "high"))
+    check("default weights: GSQ", (s["weights"], s["preset"]), ("gsq-iq3xxs", "qwen4-gsq-iq3xxs-q8"))
+    ud = superroc.read_settings(dict(base, FACTHHORIUM_WEIGHTS="ud-iq4xs"))
+    check("ud weights: their own tested context", (ud["preset"], ud["context"]), ("qwen4-ud-iq4xs-q8", 225280))
+    check("the model's native window is accepted",
+          superroc.read_settings(dict(base, FACTHHORIUM_CONTEXT="1048576"))["context"], 1048576)
+    gsq = superroc.read_settings(dict(base, FACTHHORIUM_WEIGHTS="gsq-iq3xxs"))
+    check("gsq weights: preset and file", (gsq["preset"], superroc.run_tags(gsq)[0]),
+          ("qwen4-gsq-iq3xxs-q8", "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"))
     check("f16 default context", superroc.read_settings(dict(base, FACTHHORIUM_KV="f16"))["context"], 65536)
     small = superroc.read_settings(dict(base, FACTHHORIUM_CONTEXT="8192"))
     check("small context: default output limit fits", (small["context"], small["max_tokens"]), (8192, 4096))
-    for env in ({"FACTHHORIUM_KV": "q4"}, {"FACTHHORIUM_CONTEXT": "300000"}, {"FACTHHORIUM_DRAFT_DEPTH": "5"},
+    for env in ({"FACTHHORIUM_KV": "q4"}, {"FACTHHORIUM_CONTEXT": "1048577"}, {"FACTHHORIUM_DRAFT_DEPTH": "5"},
                 {"FACTHHORIUM_PREFILL_CHUNK": "3000"},
                 {"FACTHHORIUM_CONTEXT": "8192", "FACTHHORIUM_MAX_TOKENS": "8192"}, {"FACTHHORIUM_REASONING": "max"},
-                {"FACTHHORIUM_LORA": "x.gguf"}, {"FACTHHORIUM_PRESET": "xs-q8"}):
+                {"FACTHHORIUM_LORA": "x.gguf"}, {"FACTHHORIUM_PRESET": "xs-q8"},
+                {"FACTHHORIUM_WEIGHTS": "exl3"}):
         try:
             superroc.read_settings(dict(base, **env))
             check(f"refused {env}", "accepted", "SystemExit")
@@ -147,9 +156,14 @@ def settings_checks():
         real.mkdir()
         params = Path(tmp, "parameter")
         params.mkdir()
-        for rel in superroc.FILES.values():
+        rels = [*superroc.SHARED_FILES.values(), *(r for w in superroc.WEIGHTS.values() for r in w.values())]
+        for rel in rels:
             (real / Path(rel).name).write_bytes(b"")
             (params / Path(rel).name).symlink_to(real / Path(rel).name)
+        # the GSQ build reads Unsloth's n-gram table: parameter/ links it under the GSQ shard-2 name
+        gsq_table = params / Path(superroc.WEIGHTS["gsq-iq3xxs"]["table"]).name
+        gsq_table.unlink()
+        gsq_table.symlink_to(real / Path(superroc.WEIGHTS["ud-iq4xs"]["table"]).name)
         (real / "superroc").write_bytes(b"")
         old_root = superroc.ROOT
         superroc.ROOT = Path(tmp)
@@ -159,10 +173,18 @@ def settings_checks():
             text = " ".join(command)
             check("command: Q8 KV switch", "FACTHHORIUM_KV_Q8=1" in command, True)
             check("command: mounts real paths, not the symlinks", f"{real}/mtp-Qwen4-35B-A3B-Q8_0.gguf:" in text, True)
+            paths = superroc.files(superroc.read_settings(base))
             check("command: both shards in /models",
-                  all(f"/models/{Path(superroc.FILES[k]).name}:ro" in text for k in ("model", "table")), True)
+                  all(f"/models/{Path(paths[k]).name}:ro" in text for k in ("model", "table")), True)
+            gsq_text = " ".join(superroc.engine_command(
+                superroc.read_settings(dict(base, FACTHHORIUM_WEIGHTS="gsq-iq3xxs")), "m", 1, env))
+            check("gsq: Unsloth's table mounted under the GSQ shard-2 name",
+                  f"{real}/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf:"
+                  "/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf:ro" in gsq_text, True)
+            check("gsq: its own shard 1", "/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf:ro" in gsq_text
+                  and "-m /models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" in gsq_text, True)
             check("command: MTP depth 2", "--draft-tokens 2" in text and "--speculative mtp" in text, True)
-            check("command: context and port", "--context 225280" in text and "-p 9999" in text, True)
+            check("command: context and port", "--context 327680" in text and "-p 9999" in text, True)
             lean = superroc.engine_command(superroc.read_settings(dict(base, FACTHHORIUM_VISION="off",
                                                                         FACTHHORIUM_DRAFT_DEPTH="0",
                                                                         FACTHHORIUM_KV="f16")), "m", 1, env)
@@ -170,7 +192,7 @@ def settings_checks():
             check("vision off: no projector", "--mmproj" in text or "mmproj-" in text, False)
             check("depth 0: MTP off, no head mounted", "--speculative off" in text and "mtp-" not in text, True)
             check("f16: no Q8 switch", "FACTHHORIUM_KV_Q8=1" in lean, False)
-            (params / Path(superroc.FILES["table"]).name).unlink()
+            (params / Path(paths["table"]).name).unlink()
             try:
                 superroc.engine_command(superroc.read_settings(base), "m", 1, env)
                 check("missing n-gram table refused", "accepted", "SystemExit")

@@ -180,7 +180,7 @@ The relay talks HTTP/1.0 to Super ROC, which then streams the close-delimited SS
 
 - Each chat may grow to the whole context; together they hold at most that many tokens.
 - A session's K, V and pooled-key buffers are reserved address space, backed by GPU memory in 2 MiB pieces as its chat grows (HIP virtual memory). When a session is reset for another chat, its pieces go back to the pool. The pool never maps more than one full context, so it never uses more memory than two fixed sessions of half the context.
-- When a chat needs more than the pool has left, the server evicts the idle chat, the least recently used one first. The evicted chat is not lost: its next turn reads its prompt again, about 85 s per 100,000 tokens. If the other chat is running and cannot be evicted, the request fails with `kv_pool_full` and a message saying so ("KV pool is full: ...; retry when one of them finishes").
+- When a chat needs more than the pool has left, the server evicts an idle chat, the one that is cheapest to read again: the smallest that alone frees enough, else the largest. So an orchestrator waiting on its subagents keeps its long context while a finished subagent's short one is enough. The evicted chat is not lost: its next turn reads its prompt again, about 85 s per 100,000 tokens. If the other chat is running and cannot be evicted, the request fails with `kv_pool_full` and a message saying so ("KV pool is full: ...; retry when one of them finishes").
 - Admission counts each session's share of the pool, and of the image rows, as for fixed sessions.
 
 The kernels are unchanged: rows keep their positions in one contiguous range per buffer. 2 MiB pieces matter on gfx1151. With 512 KiB or 1 MiB pieces, random reads of 544-byte K/V rows ran 30% slower than from ordinary allocations; with 2 MiB pieces at 2 MiB alignment they ran as fast. Mapping a piece takes about 0.07 ms, so a 100,000-token prompt maps about 1.2 GiB in under 0.1 s of its 85 s.
@@ -196,6 +196,8 @@ Measured on 2026-12-07 (GSQ, Q8 KV, MTP depth 2, vision on; details in `verifica
 | Decode, greedy 700-token replies (code / prose / math / list / after a 7,192-token prompt; alternating rounds after the first) | 65.3 / 63.2 / 69.4 / 62.8 / 66.1-66.3 tokens/s | 65.4-65.6 / 63.0-63.1 / 69.5 / 62.8 / 66.1-66.2 tokens/s |
 | Prefill, 7,192-token prompt | 1,176-1,186 tokens/s | 1,180-1,191 tokens/s |
 | Decode, two chats at once (sum, alternating rounds) | 92.6-100.0 tokens/s | 92.3-96.6 tokens/s, within 1.2% of the rounds around it |
+
+Three and four sessions share the pool the same way (`FACTHHORIUM_SESSIONS=3` or `4`, measured 2026-12-07 on the same 327,680 pool). Each session beyond two costs about 0.25 GiB of system memory, which is not part of the pool; with three, about 3.85 GiB stays free when the pool is full. With one or two chats running, three sessions decoded as fast as two (alternating rounds, within 1.4%). Chats decoding at the same time share about 90-97 tokens/s: 70-72 alone, 44-45 each for two, 31-33 for three, 21-25 for four. Prefill does not overlap: two prompts read together take as long as one after the other. In an orchestrator test with three sessions, an 89,673-token chat (4/4 facts) waited while two ~22,000-token chats ran together (38-42 tokens/s each), then went on with 24 tokens to read.
 
 Retrieval found all 4 facts at 230,469 tokens and again after the chat grew to 284,212, with a second chat holding 18,566 tokens. On a 65,536-token pool, idle chats were evicted four times as others grew (a chat asked again after its eviction gave the same answer), two new 36K prompts sent together ended with one answered and one refused with `kv_pool_full`, and the server kept serving.
 
@@ -248,7 +250,7 @@ Per task DFlash2 is still slower on far-context copying at 8K (-11%) and 16K (-9
 
 Planned before v0.5.0 and for a public release:
 
-- Qwen4's shared KV pool: three and four sessions are untested; a request refused because the running chats fill the pool could wait for one of them instead of failing; restoring a conversation from host memory into the pool (Super ROC's component cache, off at Facthhorium's 32 MiB cache budget) is untested.
+- Qwen4's shared KV pool: a request refused because the running chats fill the pool could wait for one of them instead of failing; restoring a conversation from host memory into the pool (Super ROC's component cache, off at Facthhorium's 32 MiB cache budget) is untested.
 - Qwen4: keep a conversation across a model_yield (Super ROC's component-cache snapshots need pinned memory, which the container's default 8 MiB memlock limit refuses; a raised limit or a native build would allow rewinds and restores); run without the container once the host's ROCm matches 7.2; MTP depths 1 and 3, FP16 above 65,536 tokens and requests above 318,054 tokens are untested; a native IQ1_M tile instead of the Q6_K repack (0.3 GB on GSQ IQ3_XXS); the GSQ IQ2_S, Q2_K_XL and IQ3_S builds are untested.
 
 - Make the engine ready for public use, possibly under a new name: full customization from one place (presets, drafter choice and depth, context, prefill chunk, LoRA on/off and scale, vision, output limit) with clear defaults and validation, and setup that fetches what a preset needs.

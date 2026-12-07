@@ -1,3 +1,199 @@
+diff --git a/src/cache/adapter.hpp b/src/cache/adapter.hpp
+index cce38b4..96b998a 100644
+--- a/src/cache/adapter.hpp
++++ b/src/cache/adapter.hpp
+@@ -2,6 +2,7 @@
+ #define SUPERROC_CACHE_ADAPTER_HPP_
+ 
+ #include <cstddef>
++#include <functional>
+ #include <memory>
+ #include <span>
+ #include <stdexcept>
+@@ -150,6 +151,16 @@ public:
+   // and leave a valid empty slot ready for cold prefill. Destruction instead
+   // drains all outstanding slot transfers before the nonthrowing release path.
+   [[nodiscard]] virtual bool Invalidate(Slot&) noexcept = 0;
++
++  // FACTHHORIUM: execution storage shared by all slots (a KV pool). The
++  // serving layer installs `reclaim`, which frees one idle slot's storage
++  // (invalidating it) and returns false when no idle slot holds any; the
++  // model calls it on its execution thread when the shared storage is short.
++  // StorageBytes is the shared storage a slot holds now. Defaults: none.
++  virtual void SetStorageReclaim(std::function<bool()>) {}
++  [[nodiscard]] virtual std::size_t StorageBytes(const Slot&) const {
++    return 0;
++  }
+ };
+ 
+ }  // namespace superroc::cache
+diff --git a/src/cache/slot.cpp b/src/cache/slot.cpp
+index 2e236b7..d1023c0 100644
+--- a/src/cache/slot.cpp
++++ b/src/cache/slot.cpp
+@@ -730,6 +730,10 @@ bool LeasedSlot::PreservationComplete() const {
+         return false;
+   return true;
+ }
++const Slot* LeasedSlot::Resident() const {
++  std::lock_guard lock(state_->mutex);
++  return state_->raw;
++}
+ SpillMetrics LeasedSlot::Metrics() const {
+   std::lock_guard lock(state_->metrics_mutex);
+   return state_->metrics;
+diff --git a/src/cache/slot.hpp b/src/cache/slot.hpp
+index 0513cc9..82f2e97 100644
+--- a/src/cache/slot.hpp
++++ b/src/cache/slot.hpp
+@@ -154,6 +154,9 @@ public:
+   // Snapshot only: another acquirer may win before Acquire. Busy slots return
+   // false; successful acquisitions still enforce exclusive generation checks.
+   [[nodiscard]] bool PreservationComplete() const;
++  // FACTHHORIUM: the slot's model storage, for read-only queries such as
++  // Adapter::StorageBytes while it is idle; null before it exists.
++  [[nodiscard]] const Slot* Resident() const;
+   [[nodiscard]] SpillMetrics Metrics() const;
+   // Stop at a piece boundary, drain its completion and release source pins.
+   // Retained partial ranges stay borrowed and can finish in the foreground.
+diff --git a/src/cli/serve/component_text_cache.cpp b/src/cli/serve/component_text_cache.cpp
+index 55379b4..2443472 100644
+--- a/src/cli/serve/component_text_cache.cpp
++++ b/src/cli/serve/component_text_cache.cpp
+@@ -12,6 +12,7 @@
+ #include <numeric>
+ #include <stdexcept>
+ #include <thread>
++#include <tuple>
+ #include <utility>
+ 
+ #include "src/cache/disk_catalog.hpp"
+@@ -408,14 +409,85 @@ struct ComponentTextCache::Impl {
+                      " automatic_bytes=" + std::to_string(automatic_bytes) +
+                      " max_bytes=" + std::to_string(max_bytes) +
+                      " disk_capacity_bytes=" + std::to_string(disk_capacity));
++    // FACTHHORIUM: a model whose slots share execution storage (the Qwen4 KV
++    // pool) frees an idle slot's through this when a request outgrows it.
++    resources->adapter->SetStorageReclaim(
++        [this] { return ReclaimIdleStorage(); });
+   }
+   ~Impl() {
++    resources->adapter->SetStorageReclaim({});
+     // Settle immutable-source readers before slots/resources/index unwind.
+     if (queue)
+       queue->Drain();
+     for (auto& entry : entries)
+       entry->slot->StopIdleSpill();
+   }
++  // FACTHHORIUM: frees the shared storage of one idle slot (a chat that is
++  // not running) for a request that outgrows the pool. The slot is taken as a
++  // cold acquisition takes it: borrowed rows are preserved first and its live
++  // frontier is forgotten, so that chat's next turn reads its prompt again.
++  // A slot without a live frontier goes first, then the least recently used.
++  // False when no idle slot holds any. Runs on the model's execution thread,
++  // outside the serving mutex.
++  bool ReclaimIdleStorage() {
++    Entry* victim = nullptr;
++    std::size_t held = 0;
++    std::size_t tokens = 0;
++    std::size_t index_of = 0;
++    {
++      const std::lock_guard lock(mutex);
++      for (std::size_t i = 0; i < entries.size(); ++i) {
++        auto& candidate = *entries[i];
++        if (candidate.busy)
++          continue;
++        const auto* slot = candidate.slot->Resident();
++        const auto bytes =
++            slot ? resources->adapter->StorageBytes(*slot) : std::size_t{0};
++        if (bytes == 0)
++          continue;
++        if (victim && std::tuple(bool(candidate.live), candidate.used) >=
++                          std::tuple(bool(victim->live), victim->used))
++          continue;
++        victim = &candidate;
++        held = bytes;
++        index_of = i;
++      }
++      if (!victim)
++        return false;
++      tokens = victim->live_tokens.size();
++      victim->busy = true;
++      victim->branch = std::make_shared<const std::uint8_t>(0);
++      victim->durable.reset();
++      if (victim->live) {
++        index.Erase(*victim->live);
++        victim->live.reset();
++        victim->live_tokens.clear();
++      }
++    }
++    bool freed = false;
++    try {
++      // Cold acquisition preserves and invalidates; the lease's release
++      // leaves the slot empty and idle.
++      auto lease = victim->slot->Acquire();
++      freed = true;
++    } catch (const std::exception& error) {
++      Logger::Warn("cache",
++                   "schema=component-cache-v1 event=kv_pool_evict_failed "
++                   "slot=" +
++                       std::to_string(index_of + 1) + " reason=" + error.what());
++    }
++    {
++      const std::lock_guard lock(mutex);
++      victim->busy = false;
++    }
++    if (freed)
++      Logger::Info("cache",
++                   "schema=component-cache-v1 event=kv_pool_evict slot=" +
++                       std::to_string(index_of + 1) + " live_tokens=" +
++                       std::to_string(tokens) +
++                       " bytes=" + std::to_string(held));
++    return freed;
++  }
+   std::unique_ptr<cache::Stream> Stream() {
+     auto stream = resources->stream();
+     if (!stream)
+diff --git a/src/cli/serve/openai_chat.cpp b/src/cli/serve/openai_chat.cpp
+index c5990ec..85d60a0 100644
+--- a/src/cli/serve/openai_chat.cpp
++++ b/src/cli/serve/openai_chat.cpp
+@@ -44,6 +44,15 @@ namespace superroc::server {
+ 
+ namespace {
+ std::atomic<bool> g_accept_any_model_name{false};
++
++// FACTHHORIUM (KvShared): a request refused by a full shared KV pool is the
++// client's to act on (wait for the other chat, or start a smaller one), so
++// its cause is sent on instead of the fixed "generation failed".
++std::string_view KvPoolFullMessage(const std::exception& error) {
++  const std::string_view what = error.what();
++  const auto at = what.find("KV pool is full");
++  return at == std::string_view::npos ? std::string_view{} : what.substr(at);
++}
+ }  // namespace
+ 
+ void SetAcceptAnyModelName(bool accept) {
+@@ -4507,12 +4516,16 @@ HttpResponse StreamingResponse(
+                 throw;
+               // Retain the cause in logs alongside the client's stable code.
+               Logger::Error("chat", error.what());
+-              stream_log->error_code = "generation_failed";
++              const auto pool_full = KvPoolFullMessage(error);
++              const char* code =
++                  pool_full.empty() ? "generation_failed" : "kv_pool_full";
++              stream_log->error_code = code;
+               json::Value err = json::Value::object();
+               json::Value detail = json::Value::object();
+-              detail["message"] = "generation failed";
++              detail["message"] = pool_full.empty() ? std::string("generation failed")
++                                                    : std::string(pool_full);
+               detail["type"] = "server_error";
+-              detail["code"] = "generation_failed";
++              detail["code"] = code;
+               err["error"] = std::move(detail);
+               stream_log->error_event_sent = writer(Sse(err));
+               (void)writer("data: [DONE]\n\n");
 diff --git a/src/cli/serve/text_model_runner.cpp b/src/cli/serve/text_model_runner.cpp
 index 9171e85..3db6926 100644
 --- a/src/cli/serve/text_model_runner.cpp
@@ -187,6 +383,64 @@ index d946158..774be33 100644
      ${QFN_MMQ_DIR}/mmid.hip.cpp
      ${QFN_MMQ_DIR}/mmvq.hip.cpp
      ${QFN_MMQ_DIR}/moe_wave64.hip.cpp
+diff --git a/src/models/qwen38_flash_next/continuation_adapter.cpp b/src/models/qwen38_flash_next/continuation_adapter.cpp
+index 2ab2759..0b2bd03 100644
+--- a/src/models/qwen38_flash_next/continuation_adapter.cpp
++++ b/src/models/qwen38_flash_next/continuation_adapter.cpp
+@@ -517,6 +517,15 @@ void ContinuationAdapter::BeginRestore(
+   state.session->logits_.reserve(model_->VocabSize());
+   std::vector<Coverage> coverage(descriptors_.size());
+   state.GuardAll();
++  {
++    // FACTHHORIUM (KvShared): map the rows the loads write. Their zero fills
++    // run on the executor stream, settled by the drain below before any load.
++    // A full pool refuses the restore; the caller falls back to a cold slot.
++    std::string error;
++    if (!model_->executor_->EnsureRows(*state.session->session_,
++                                       std::max(target, draft), &error))
++      throw std::runtime_error(error);
++  }
+   Check(hipStreamSynchronize(model_->executor_->stream()));
+   state.session->session_->PreserveSnapshots(0, 0);
+   state.expected = std::move(ordered);
+@@ -944,6 +953,14 @@ bool ContinuationAdapter::Validate(
+   state.expected.clear();
+   return true;
+ }
++void ContinuationAdapter::SetStorageReclaim(std::function<bool()> reclaim) {
++  model_->executor_->SetKvReclaim(std::move(reclaim));
++}
++
++std::size_t ContinuationAdapter::StorageBytes(const cache::Slot& slot) const {
++  return model_->executor_->PooledBytes(*As(slot).session->session_);
++}
++
+ bool ContinuationAdapter::Invalidate(cache::Slot& slot) noexcept {
+   State* resetting = nullptr;
+   try {
+@@ -960,6 +977,9 @@ bool ContinuationAdapter::Invalidate(cache::Slot& slot) noexcept {
+     // Reassign a healthy resident slot without rebuilding its MTP graphs.
+     // Failed state and explicit Session::Reset still release all scratch.
+     state.session->ResetImpl(!state.failed && state.session->IsValid());
++    // FACTHHORIUM (KvShared): an empty slot gives its KV rows back to the
++    // pool. BeforeRelease above settled every borrower and reader of them.
++    model_->executor_->ReleaseRows(*state.session->session_);
+     state.failed = false;
+     state.restoring = false;
+     state.expected.clear();
+diff --git a/src/models/qwen38_flash_next/continuation_adapter.hpp b/src/models/qwen38_flash_next/continuation_adapter.hpp
+index eb89978..afccb50 100644
+--- a/src/models/qwen38_flash_next/continuation_adapter.hpp
++++ b/src/models/qwen38_flash_next/continuation_adapter.hpp
+@@ -81,6 +81,8 @@ public:
+   [[nodiscard]] bool Validate(
+       cache::Slot&, std::span<const cache::ComponentPosition>) override;
+   [[nodiscard]] bool Invalidate(cache::Slot&) noexcept override;
++  void SetStorageReclaim(std::function<bool()>) override;
++  [[nodiscard]] std::size_t StorageBytes(const cache::Slot&) const override;
+ 
+ private:
+   class State;
 diff --git a/src/models/qwen38_flash_next/continuation_layout.cpp b/src/models/qwen38_flash_next/continuation_layout.cpp
 index a48ae51..7c91bcb 100644
 --- a/src/models/qwen38_flash_next/continuation_layout.cpp
@@ -220,8 +474,63 @@ index a48ae51..7c91bcb 100644
      add(ContinuationPart::kDraftPooledKeys, std::size_t{c.indexer_head_dim} * 2,
          0);
      add(ContinuationPart::kDraftRawKeys, 0,
+diff --git a/src/models/qwen38_flash_next/engine.cpp b/src/models/qwen38_flash_next/engine.cpp
+index 3ac025c..e52028d 100644
+--- a/src/models/qwen38_flash_next/engine.cpp
++++ b/src/models/qwen38_flash_next/engine.cpp
+@@ -16,6 +16,7 @@
+ #include "src/core/gguf_reader.hpp"
+ #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
+ #include "src/models/qwen38_flash_next/draft_vocab.hpp"
++#include "src/models/qwen38_flash_next/kv_format.hpp"
+ #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
+ #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
+ #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+@@ -431,6 +432,11 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
+     exec.max_logit_rows = static_cast<std::uint32_t>(
+         std::min<std::uint64_t>(exec.max_batch, options.max_logit_rows));
+   }
++  // FACTHHORIUM: one KV pool of --context rows for every session.
++  if (KvShared()) {
++    exec.kv_pool_rows = options.max_context;
++    exec.kv_pool_sessions = std::max<std::uint32_t>(1, options.decode_concurrency);
++  }
+   m->executor_ =
+       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
+   if (!m->executor_) {
+@@ -517,8 +523,15 @@ std::size_t Model::ResidentBytes() const noexcept {
+ 
+ std::size_t Model::SessionBytes(core::SessionMode mode,
+                                 std::uint32_t context) const noexcept {
++  // FACTHHORIUM (KvShared): the executor claims a share of the KV pool per
++  // session; claim the image rows the same way, as the upstream layout's
++  // sessions x (context / sessions) did.
++  const std::uint32_t share =
++      executor_->KvPooled()
++          ? (context + DecodeConcurrency() - 1) / DecodeConcurrency()
++          : context;
+   const std::size_t vision =
+-      vision_ ? std::size_t{context} * (config().hidden_size * sizeof(float) +
++      vision_ ? std::size_t{share} * (config().hidden_size * sizeof(float) +
+                                         3 * sizeof(std::int32_t)) +
+                     64
+               : 0;
+@@ -1501,6 +1514,13 @@ bool Session::PrepareDecode(const DecodeRequest& request,
+     return stop_at_eos && model_->IsStopToken(token);
+   };
+   rocm::Executor& exec = *model_->executor_;
++  // FACTHHORIUM (KvShared): map this step's rows now, so a full pool fails
++  // this request alone instead of a decode batch it shares.
++  if (!exec.EnsureRows(*session_,
++                       std::uint64_t{session_->position()} +
++                           exec.max_speculative() + 1,
++                       error_msg))
++    return false;
+   const std::size_t room = ContextSize() - tokens_.size();
+   const std::size_t cap =
+       std::min<std::size_t>({max_tokens, room, exec.max_speculative()});
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/batch.cpp b/src/models/qwen38_flash_next/kernels/rocm/batch.cpp
-index a1c8e6c..62ff514 100644
+index a1c8e6c..fd1929b 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/batch.cpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/batch.cpp
 @@ -47,6 +47,8 @@ WeightType EmbeddingType(core::GgmlType type) {
@@ -233,7 +542,16 @@ index a1c8e6c..62ff514 100644
      default:
        throw std::logic_error("unsupported Flash-Next embedding format");
    }
-@@ -649,6 +651,7 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
+@@ -201,6 +203,8 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
+       if (items[j].session == item.session)
+         return Fail(error, "MTP body requests must be independent");
+     }
++    if (!EnsureRows(*item.session, item.session->mtp_.position + n, error))
++      return false;
+     for (const auto token : item.tokens) {
+       if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size)
+         return Fail(error, "MTP token out of range");
+@@ -649,6 +653,7 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
    // MTP block's eh_proj halves run here at draft rows x streams).
    if (w.type == core::GgmlType::kQ6_K || w.type == core::GgmlType::kQ4_K ||
        w.type == core::GgmlType::kQ5_K ||
@@ -241,6 +559,18 @@ index a1c8e6c..62ff514 100644
        w.type == core::GgmlType::kQ4_0_ROCMFP4 ||
        w.type == core::GgmlType::kQ4_0_ROCMFP4_FAST) {
      for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
+@@ -812,6 +817,11 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
+         return Fail(error, "decode batch contains a duplicate session");
+       }
+     }
++    // FACTHHORIUM (KvShared): map the chain's rows (decode prepared them
++    // already, so this is the check alone).
++    if (!EnsureRows(*item.session,
++                    item.session->position_ + item.tokens.size(), error))
++      return false;
+     for (const auto token : item.tokens) {
+       if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size) {
+         return Fail(error, "token out of range");
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/device_model.cpp b/src/models/qwen38_flash_next/kernels/rocm/device_model.cpp
 index 54c96fc..da91d22 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/device_model.cpp
@@ -492,7 +822,7 @@ index 54c96fc..da91d22 100644
        }
      }
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
-index 02405c5..d7ae210 100644
+index 02405c5..3e91112 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
 @@ -250,6 +250,12 @@ WeightType SmallType(GgmlType type) {
@@ -529,47 +859,244 @@ index 02405c5..d7ae210 100644
  
  bool IsFp4(GgmlType t) {
    return t == GgmlType::kQ4_0_ROCMFP4 || t == GgmlType::kQ4_0_ROCMFP4_FAST;
-@@ -1934,6 +1954,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -413,6 +433,73 @@ void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
+ 
+ }  // namespace
+ 
++// FACTHHORIUM (KvShared): the KV pool every session of one executor shares.
++// Device memory comes in 2 MiB pieces mapped into each session's reserved
++// address space: 2 MiB is the smallest piece the GPU maps with one large page
++// on gfx1151 (smaller pieces read random K/V rows 30% slower; measured
++// 2026-12-07, qwen4-gate/vmm-test). The budget is what one session needs for
++// its whole --context, so all sessions together never map more than the
++// upstream layout allocated for sessions x (--context / sessions) rows, up to
++// the 2 MiB rounding of each buffer.
++struct KvPool {
++  static constexpr std::size_t kPiece = std::size_t{2} << 20;
++  // Rows mapped beyond the ones a call asks for. The kernels clamp their
++  // reads to the live rows; the margin only spares a commit per few steps.
++  static constexpr std::uint32_t kMarginRows = 1024;
++  std::uint32_t rows{0};
++  std::uint32_t sessions{1};
++  hipMemAllocationProp prop{};
++  hipMemAccessDesc access{};
++  std::mutex mutex;
++  std::uint64_t budget{0};  ///< pieces; set by the first session
++  std::uint64_t used{0};    ///< pieces mapped by all sessions
++  std::function<bool()> reclaim;
++};
++
++namespace {
++std::string MiB(std::uint64_t pieces) {
++  return std::to_string(pieces * (KvPool::kPiece >> 20)) + " MiB";
++}
++
++/// Reserves address space for `full` bytes of a pooled buffer, mapping none.
++bool ReservePoolRegion(Session::PoolRegion& region, std::size_t full,
++                       std::size_t unit_bytes, std::uint32_t ratio,
++                       std::string* error_msg) {
++  region.full = full;
++  region.unit_bytes = unit_bytes;
++  region.ratio = ratio;
++  region.reserved = (full + KvPool::kPiece - 1) / KvPool::kPiece * KvPool::kPiece;
++  void* base = nullptr;
++  if (!Check(hipMemAddressReserve(&base, region.reserved, KvPool::kPiece,
++                                  nullptr, 0),
++             "KV pool address reservation", error_msg))
++    return false;
++  region.base = static_cast<std::uint8_t*>(base);
++  return true;
++}
++
++/// Pieces a pooled buffer needs to hold rows [0, rows).
++std::size_t PoolPieces(const Session::PoolRegion& region, std::uint64_t rows) {
++  const std::uint64_t units =
++      region.ratio == 1 ? rows : (rows + region.ratio - 1) / region.ratio;
++  const std::uint64_t bytes =
++      std::min<std::uint64_t>(region.reserved, units * region.unit_bytes);
++  return static_cast<std::size_t>((bytes + KvPool::kPiece - 1) /
++                                  KvPool::kPiece);
++}
++
++/// Unmaps and frees every piece of the region; returns how many it held.
++std::size_t UnmapPoolRegion(Session::PoolRegion& region) noexcept {
++  const auto held = region.pieces.size();
++  for (std::size_t piece = held; piece-- > 0;) {
++    (void)hipMemUnmap(region.base + piece * KvPool::kPiece, KvPool::kPiece);
++    (void)hipMemRelease(region.pieces[piece]);
++  }
++  region.pieces.clear();
++  return held;
++}
++}  // namespace
++
+ namespace {
+ constexpr std::uint64_t kSnapshotReuseBytes = 8ULL << 20;
+ // Device memory kept free beyond the executor's own lazy scratch, for the
+@@ -926,6 +1013,17 @@ Session::~Session() {
+   for (void* p : allocations_) {
+     (void)hipFree(p);
+   }
++  // FACTHHORIUM (KvShared): pooled buffers go back to the pool.
++  if (!pool_regions_.empty()) {
++    (void)hipDeviceSynchronize();
++    std::size_t freed = 0;
++    for (auto& region : pool_regions_) {
++      freed += UnmapPoolRegion(region);
++      (void)hipMemAddressFree(region.base, region.reserved);
++    }
++    const std::lock_guard lock(pool_->mutex);
++    pool_->used -= freed;
++  }
+ }
+ 
+ void Session::RestoreVisionLayout(const qwen::vision::RopeLayout& layout,
+@@ -1507,6 +1605,33 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
+   if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
+     return nullptr;
+   }
++  if (e->options_.kv_pool_rows != 0) {
++    // FACTHHORIUM (KvShared): pooled buffers are reserved address space
++    // backed by device memory as sessions grow (HIP virtual memory).
++    int device = 0;
++    int vmm = 0;
++    if (!Check(hipGetDevice(&device), "KV pool device", error_msg) ||
++        !Check(hipDeviceGetAttribute(
++                   &vmm, hipDeviceAttributeVirtualMemoryManagementSupported,
++                   device),
++               "KV pool virtual memory support", error_msg))
++      return nullptr;
++    if (vmm == 0) {
++      AssignError(error_msg,
++                  "FACTHHORIUM_KV_SHARED needs HIP virtual memory management, "
++                  "which this device does not support");
++      return nullptr;
++    }
++    auto pool = std::make_shared<KvPool>();
++    pool->rows = e->options_.kv_pool_rows;
++    pool->sessions = std::max<std::uint32_t>(1, e->options_.kv_pool_sessions);
++    pool->prop.type = hipMemAllocationTypePinned;
++    pool->prop.location.type = hipMemLocationTypeDevice;
++    pool->prop.location.id = device;
++    pool->access.location = pool->prop.location;
++    pool->access.flags = hipMemAccessFlagsProtReadWrite;
++    e->kv_pool_ = std::move(pool);
++  }
+   if (!Check(hipEventCreateWithFlags(&e->counts_ready_, hipEventDisableTiming),
+              "expert counts event", error_msg)) {
+     return nullptr;
+@@ -1934,6 +2059,32 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
    s->attention_.resize(c.num_layers);
    auto& a = s->allocations_;
    const std::size_t kv_row = c.AttentionKvDim();
 +  // FACTHHORIUM: cache rows in the active format (KvQ8), counted in halves.
 +  const std::size_t kv_halves = KvRowBytes(kv_row) / sizeof(__half);
++  // FACTHHORIUM (KvShared): with a pool, the K, V and pooled-key buffers are
++  // reserved address space (mapped by EnsureRows); otherwise allocated whole.
++  if (kv_pool_ && max_context > kv_pool_->rows) {
++    AssignError(error_msg, "session context exceeds the KV pool");
++    return nullptr;
++  }
++  s->pool_ = kv_pool_;
++  const auto rows_buffer = [&](std::size_t units, std::size_t unit_bytes,
++                               std::uint32_t ratio) -> __half* {
++    if (!kv_pool_)
++      return Alloc<__half>(a, units * unit_bytes / sizeof(__half), error_msg,
++                           &s->allocated_bytes_);
++    auto& region = s->pool_regions_.emplace_back();
++    if (!ReservePoolRegion(region, units * unit_bytes, unit_bytes, ratio,
++                           error_msg)) {
++      s->pool_regions_.pop_back();
++      a.push_back(nullptr);  // fails the null check below
++      return nullptr;
++    }
++    return reinterpret_cast<__half*>(region.base);
++  };
++  const std::size_t kv_unit = kv_halves * sizeof(__half);
++  const std::size_t block_unit = std::size_t{c.indexer_head_dim} * sizeof(__half);
++  const std::size_t blocks = std::size_t{max_context / c.compress_ratio + 1};
    const std::size_t conv_elems =
        static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
    const std::size_t state_elems = static_cast<std::size_t>(c.ssm_num_v_heads) *
-@@ -1946,11 +1968,12 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -1946,20 +2097,13 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
        l.state = Alloc<float>(a, state_elems, error_msg, &s->allocated_bytes_);
      } else {
        auto& at = s->attention_[il];
+-      at.k_cache =
+-          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
+-                        error_msg, &s->allocated_bytes_);
+-      at.v_cache =
+-          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
+-                        error_msg, &s->allocated_bytes_);
 +      // FACTHHORIUM: kv_halves is kv_row with F16 rows, 17/32 of it with Q8.
-       at.k_cache =
--          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-+          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_halves,
-                         error_msg, &s->allocated_bytes_);
-       at.v_cache =
--          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-+          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_halves,
-                         error_msg, &s->allocated_bytes_);
++      at.k_cache = rows_buffer(max_context, kv_unit, 1);
++      at.v_cache = rows_buffer(max_context, kv_unit, 1);
        at.index_k = Alloc<float>(
            a, static_cast<std::size_t>(s->index_capacity_) * c.indexer_head_dim,
-@@ -1973,10 +1996,10 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+           error_msg, &s->allocated_bytes_);
+-      at.block_k = Alloc<__half>(
+-          a,
+-          static_cast<std::size_t>(max_context / c.compress_ratio + 1) *
+-              c.indexer_head_dim,
+-          error_msg, &s->allocated_bytes_);
++      at.block_k = rows_buffer(blocks, block_unit, c.compress_ratio);
+     }
+   }
+   if (c.ple_layer >= 0) {
+@@ -1972,18 +2116,12 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+     s->mtp_.target_hidden = Alloc<float>(
          a, static_cast<std::size_t>(options_.max_speculative) * c.HcDim(),
          error_msg, &s->allocated_bytes_);
-     s->mtp_.k_cache =
+-    s->mtp_.k_cache =
 -        Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-+        Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_halves,
-                       error_msg, &s->allocated_bytes_);
-     s->mtp_.v_cache =
+-                      error_msg, &s->allocated_bytes_);
+-    s->mtp_.v_cache =
 -        Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-+        Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_halves,
-                       error_msg, &s->allocated_bytes_);
+-                      error_msg, &s->allocated_bytes_);
++    s->mtp_.k_cache = rows_buffer(max_context, kv_unit, 1);
++    s->mtp_.v_cache = rows_buffer(max_context, kv_unit, 1);
      s->mtp_.index_k =
          Alloc<float>(a, std::size_t{s->index_capacity_} * c.indexer_head_dim,
-@@ -2140,8 +2163,9 @@ std::size_t Executor::SessionBytes(
+                      error_msg, &s->allocated_bytes_);
+-    s->mtp_.block_k = Alloc<__half>(
+-        a, std::size_t{max_context / c.compress_ratio + 1} * c.indexer_head_dim,
+-        error_msg, &s->allocated_bytes_);
++    s->mtp_.block_k = rows_buffer(blocks, block_unit, c.compress_ratio);
+     s->mtp_.h = Alloc<float>(a, c.HcDim(), error_msg, &s->allocated_bytes_);
+     if (!model_->draft_output().empty()) {
+       s->mtp_.draft_rows = Alloc<std::uint8_t>(
+@@ -1998,6 +2136,21 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+       return nullptr;
+     }
+   }
++  if (kv_pool_) {
++    // The pool holds what one session needs for its whole context.
++    std::uint64_t pieces = 0;
++    for (const auto& region : s->pool_regions_)
++      pieces += PoolPieces(region, max_context);
++    const std::lock_guard lock(kv_pool_->mutex);
++    if (kv_pool_->budget == 0) {
++      kv_pool_->budget = pieces;
++      std::fprintf(stderr,
++                   "FACTHHORIUM_KV_SHARED pool: %u rows for %u sessions, %zu "
++                   "buffers per session, budget %s\n",
++                   kv_pool_->rows, kv_pool_->sessions, s->pool_regions_.size(),
++                   MiB(pieces).c_str());
++    }
++  }
+   // The zero fills above run on the null stream; nothing may read the new
+   // buffers until they have landed.
+   if (!Check(hipDeviceSynchronize(), "session init", error_msg)) {
+@@ -2140,8 +2293,15 @@ std::size_t Executor::SessionBytes(
        std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
    const std::size_t ple =
        c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
++  // FACTHHORIUM (KvShared): with a pool, each session claims its share of
++  // the pool's rows for admission, as sessions x (rows / sessions) did.
++  if (kv_pool_)
++    max_context = static_cast<std::uint32_t>(
++        (std::uint64_t{max_context} + kv_pool_->sessions - 1) /
++        kv_pool_->sessions);
 +  // FACTHHORIUM: K and V rows in the active cache format (KvQ8).
    const std::size_t kv =
 -      2 * std::size_t{max_context} * c.AttentionKvDim() * sizeof(__half);
@@ -577,7 +1104,156 @@ index 02405c5..d7ae210 100644
    const std::size_t index =
        std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
            c.indexer_head_dim * sizeof(float) +
-@@ -2317,7 +2341,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
+@@ -2170,6 +2330,148 @@ std::size_t Executor::SessionBytes(
+               : 0);
+ }
+ 
++bool Executor::EnsureRows(Session& session, std::uint64_t rows,
++                          std::string* error_msg) const {
++  // Upstream layout, or rows already mapped: the per-step cost is this check.
++  if (!session.pool_ || rows <= session.pool_rows_)
++    return true;
++  auto& pool = *session.pool_;
++  const std::uint64_t target = std::min<std::uint64_t>(
++      session.max_context_, rows + KvPool::kMarginRows);
++  std::uint64_t need = 0;
++  for (const auto& region : session.pool_regions_) {
++    const auto want = PoolPieces(region, target);
++    if (want > region.pieces.size())
++      need += want - region.pieces.size();
++  }
++  if (need != 0) {
++    // Claim the pieces first; while the pool is short, the server frees an
++    // idle session's (a chat that is not running), one at a time.
++    for (;;) {
++      std::function<bool()> reclaim;
++      std::uint64_t used = 0;
++      {
++        const std::lock_guard lock(pool.mutex);
++        if (pool.used + need <= pool.budget) {
++          pool.used += need;
++          break;
++        }
++        reclaim = pool.reclaim;
++        used = pool.used;
++      }
++      if (!reclaim || !reclaim()) {
++        AssignError(error_msg,
++                    "KV pool is full: this chat needs room for " +
++                        std::to_string(rows) +
++                        " tokens, and the chats running beside it hold the "
++                        "rest of the " +
++                        std::to_string(pool.rows) +
++                        " tokens all sessions share (" + MiB(used) + " of " +
++                        MiB(pool.budget) +
++                        "); retry when one of them finishes");
++        return false;
++      }
++    }
++    std::uint64_t mapped = 0;
++    bool ok = true;
++    for (auto& region : session.pool_regions_) {
++      const auto want = PoolPieces(region, target);
++      while (ok && region.pieces.size() < want) {
++        auto* at = region.base + region.pieces.size() * KvPool::kPiece;
++        hipMemGenericAllocationHandle_t piece{};
++        ok = Check(hipMemCreate(&piece, KvPool::kPiece, &pool.prop, 0),
++                   "KV pool memory", error_msg);
++        if (!ok)
++          break;
++        ok = Check(hipMemMap(at, KvPool::kPiece, 0, piece, 0), "KV pool map",
++                   error_msg);
++        if (!ok) {
++          (void)hipMemRelease(piece);
++          break;
++        }
++        ok = Check(hipMemSetAccess(at, KvPool::kPiece, &pool.access, 1),
++                   "KV pool access", error_msg);
++        if (!ok) {
++          (void)hipMemUnmap(at, KvPool::kPiece);
++          (void)hipMemRelease(piece);
++          break;
++        }
++        region.pieces.push_back(piece);
++        ++mapped;
++        // Fresh rows start zeroed, as the upstream allocation's did. Stream
++        // order puts the fill before every kernel that writes these rows; a
++        // restore's copies on other streams wait for this stream first
++        // (ContinuationAdapter::BeginRestore).
++        ok = Check(hipMemsetAsync(at, 0, KvPool::kPiece, stream_),
++                   "KV pool zero fill", error_msg);
++      }
++      if (!ok)
++        break;
++    }
++    if (mapped != need) {
++      const std::lock_guard lock(pool.mutex);
++      pool.used -= need - mapped;
++    }
++    if (!ok) {
++      if (error_msg)
++        *error_msg = "KV pool could not map device memory (" + *error_msg +
++                     "); system memory may be low";
++      return false;
++    }
++  }
++  session.pool_rows_ = static_cast<std::uint32_t>(target);
++  return true;
++}
++
++void Executor::ReleaseRows(Session& session) const {
++  if (!session.pool_)
++    return;
++  session.pool_rows_ = 0;
++  std::size_t held = 0;
++  for (const auto& region : session.pool_regions_)
++    held += region.pieces.size();
++  if (held == 0)
++    return;
++  try {
++    // Executor-level snapshots may still borrow these rows in place.
++    session.PreserveSnapshots(0, 0);
++  } catch (const std::exception& e) {
++    // Keep the memory: a borrower would read unmapped rows. The next reset
++    // tries again; the pool only stays fuller.
++    std::fprintf(stderr, "FACTHHORIUM_KV_SHARED: kept a reset session's rows: %s\n",
++                 e.what());
++    return;
++  }
++  // No queued kernel may still touch the rows.
++  (void)hipStreamSynchronize(stream_);
++  std::size_t freed = 0;
++  for (auto& region : session.pool_regions_)
++    freed += UnmapPoolRegion(region);
++  const std::lock_guard lock(session.pool_->mutex);
++  session.pool_->used -= freed;
++}
++
++void Executor::SetKvReclaim(std::function<bool()> reclaim) const {
++  if (!kv_pool_)
++    return;
++  const std::lock_guard lock(kv_pool_->mutex);
++  kv_pool_->reclaim = std::move(reclaim);
++}
++
++std::size_t Executor::PooledBytes(const Session& session) const noexcept {
++  std::size_t pieces = 0;
++  for (const auto& region : session.pool_regions_)
++    pieces += region.pieces.size();
++  return pieces * KvPool::kPiece;
++}
++
++Executor::KvPoolUse Executor::KvPoolUsage() const noexcept {
++  if (!kv_pool_)
++    return {};
++  const std::lock_guard lock(kv_pool_->mutex);
++  return {kv_pool_->budget * KvPool::kPiece, kv_pool_->used * KvPool::kPiece};
++}
++
+ std::size_t Executor::DeferredScratchBytes() const {
+   const auto& c = config();
+   std::size_t bytes = batch_logits_ == nullptr
+@@ -2317,7 +2619,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
      }
      return true;
    }
@@ -586,7 +1262,7 @@ index 02405c5..d7ae210 100644
        w.experts == 1 && w.cols == q.k && q.n > 0 && q.n <= kVecBatch &&
        w.cols % 256 == 0) {
      if (qfn_mmq_kquant_dense_vec_preq(static_cast<int>(w.type), w.data, q.data,
-@@ -2647,8 +2671,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
+@@ -2647,8 +2949,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
    }
    // Qwen4 Q4_K_M dense Q4_K/Q5_K projections: the vendored mmvq kernel on
    // narrow batches, mmq tiles on wide ones.
@@ -596,7 +1272,7 @@ index 02405c5..d7ae210 100644
      if (n_tokens == 0) {
        return true;
      }
-@@ -3325,6 +3348,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
+@@ -3325,6 +3626,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
        case GgmlType::kQ6_K:  // Qwen4 Q4_K_M down experts
          rc = qfn_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
@@ -607,7 +1283,7 @@ index 02405c5..d7ae210 100644
        case GgmlType::kQ5_1:
          rc = qfn_mmq_q5_1_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
-@@ -3332,6 +3359,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
+@@ -3332,6 +3637,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
          rc = qfn_mmq_q8_0_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
        default:
@@ -618,7 +1294,7 @@ index 02405c5..d7ae210 100644
          break;
      }
    }
-@@ -3348,9 +3379,17 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
+@@ -3348,9 +3657,17 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                              std::string* error_msg) const {
    const bool same_shape = a.type == b.type && a.rows == b.rows &&
                            a.cols == b.cols && a.experts == b.experts;
@@ -637,7 +1313,7 @@ index 02405c5..d7ae210 100644
      // The shared expert quantized the same rows (or their producer did).
      const void* ready = ReadyQ8(x, n_tokens, a.cols);
      if ((ready != nullptr
-@@ -4116,6 +4155,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
+@@ -4116,6 +4433,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
          !projections_ready && n_tokens >= kWidePrefillRows &&
          n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
          !FnInt4Applies(l.attn_qkv, n_tokens) && l.attn_qkv.rows == 13312 &&
@@ -645,7 +1321,17 @@ index 02405c5..d7ae210 100644
          l.attn_qkv.cols == 2560 && c.num_heads == 24 && c.num_kv_heads == 2 &&
          c.head_dim == 256 && c.rotary_dim == 64;
      if (fused_projection) {
-@@ -5190,7 +5230,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
+@@ -4974,6 +5292,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
+     AssignError(error_msg, "session context is full");
+     return false;
+   }
++  // FACTHHORIUM (KvShared): map this pass's rows before any device work.
++  if (!EnsureRows(session, session.position_ + n, error_msg))
++    return false;
+   for (auto t : tokens) {
+     if (t < 0 || static_cast<std::uint32_t>(t) >= c.vocab_size) {
+       AssignError(error_msg, "token out of range");
+@@ -5190,7 +5511,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                 "token upload", error_msg)) {
        return false;
      }
@@ -654,7 +1340,7 @@ index 02405c5..d7ae210 100644
                  s_.tokens, s_.res, n, c.hidden_size, c.hc_count, stream_);
      session.vision_input_.Inject(s_.res, start_pos, n, c.hidden_size,
                                   c.hc_count, stream_);
-@@ -5520,7 +5560,11 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
+@@ -5520,7 +5841,11 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
    h.full_attention_interval = c.full_attention_interval;
    h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();
    h.state_elems = c.ssm_num_v_heads * c.ssm_head_dim * c.ssm_head_dim;
@@ -667,7 +1353,27 @@ index 02405c5..d7ae210 100644
    h.indexer_head_dim = c.indexer_head_dim;
    h.compress_ratio = c.compress_ratio;
    h.hc_dim = c.HcDim();
-@@ -6394,7 +6438,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
+@@ -5923,6 +6248,10 @@ bool Executor::RestoreSnapshot(Session& session,
+   }
+   if (layout.images.empty())
+     session.ConfigureVision(nullptr, nullptr, stream_);
++  // FACTHHORIUM (KvShared): map the rows the copies write (zeroed on this
++  // stream, which the drain below settles before any copy).
++  if (!EnsureRows(session, h.position, error_msg))
++    return false;
+   // The session's queued work targets buffers the copies overwrite.
+   if (!Check(hipStreamSynchronize(stream_), "restore drain", error_msg)) {
+     return false;
+@@ -6310,6 +6639,8 @@ bool Executor::MtpForward(Session& session,
+     AssignError(error_msg, "MTP context is full");
+     return false;
+   }
++  if (!EnsureRows(session, pos + n, error_msg))
++    return false;
+   if (session.continuation_hooks_)
+     session.continuation_hooks_->BeforeWrite(
+         true, pos, pos + n, session.mtp_.blocks,
+@@ -6394,7 +6725,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
    }
    EmbedTokens(model_->mtp_token_embd().empty() ? model_->token_embd().data
                                                 : model_->mtp_token_embd().data,
@@ -676,7 +1382,7 @@ index 02405c5..d7ae210 100644
                              ? model_->token_embd().type
                              : model_->mtp_token_embd().type),
                s_.tokens, s_.mtp_embd, n, c.hidden_size, 1, stream_);
-@@ -6628,6 +6672,31 @@ std::size_t DevBytes(const DeviceTensor& t) {
+@@ -6628,6 +6959,31 @@ std::size_t DevBytes(const DeviceTensor& t) {
      case GgmlType::kQ6_K:
        row = static_cast<std::size_t>(t.cols / 256) * 210;
        break;
@@ -708,6 +1414,99 @@ index 02405c5..d7ae210 100644
      case GgmlType::kQ4_0_ROCMFP4:
        row = static_cast<std::size_t>(t.cols / 32) * 18;
        break;
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/executor.hpp b/src/models/qwen38_flash_next/kernels/rocm/executor.hpp
+index 1acdcfe..9dc163e 100644
+--- a/src/models/qwen38_flash_next/kernels/rocm/executor.hpp
++++ b/src/models/qwen38_flash_next/kernels/rocm/executor.hpp
+@@ -32,6 +32,7 @@ namespace superroc::models::qwen38_flash_next::rocm {
+ 
+ class Executor;
+ class SnapshotAllocator;
++struct KvPool;
+ struct ArgmaxCandidate;
+ struct SnapshotHeader;
+ struct SnapshotRegistry;
+@@ -114,6 +115,18 @@ public:
+   /// Drops every token; the next Forward starts at position 0. Cache slot
+   /// reassignment may retain bounded MTP scratch and its recorded graphs.
+   void Reset(bool reuse_mtp = false);
++  /// FACTHHORIUM (KvShared): a K, V or pooled-key buffer of the shared KV
++  /// pool. Address space for the whole --context is reserved at creation;
++  /// device memory backs it in 2 MiB pieces from the start, only as far as
++  /// the rows in use (Executor::EnsureRows).
++  struct PoolRegion {
++    std::uint8_t* base{nullptr};
++    std::size_t reserved{0};   ///< address space, a multiple of 2 MiB
++    std::size_t full{0};       ///< the upstream allocation's size
++    std::size_t unit_bytes{0};  ///< bytes per row, or per pooled block
++    std::uint32_t ratio{1};     ///< rows per unit (compress_ratio for blocks)
++    std::vector<hipMemGenericAllocationHandle_t> pieces;  ///< mapped 2 MiB pieces
++  };
+   void SetCancellationCheck(std::function<bool()> check);
+   [[nodiscard]] bool CheckCancellation(std::string* error) const;
+   [[nodiscard]] bool Cancelled() const noexcept { return cancelled_; }
+@@ -211,6 +224,9 @@ private:
+   std::vector<void*> allocations_;
+   std::size_t allocated_bytes_{0};
+   std::size_t rollback_bytes_{0};
++  std::shared_ptr<KvPool> pool_;
++  std::vector<PoolRegion> pool_regions_;
++  std::uint32_t pool_rows_{0};  ///< rows every pooled buffer holds now
+   std::function<bool()> is_cancelled_;
+   std::vector<float*> rollback_allocations_;
+   std::uint32_t rollback_depth_{0};
+@@ -253,6 +269,11 @@ public:
+     std::uint32_t max_logit_rows{1};
+     /// Longest speculative batch; bounds the recurrent snapshot storage.
+     std::uint32_t max_speculative{1};
++    /// FACTHHORIUM (KvShared): rows of the KV pool every session shares, 0
++    /// for upstream per-session allocations; and how many sessions serve
++    /// from it (their admission claim is a share of the pool).
++    std::uint32_t kv_pool_rows{0};
++    std::uint32_t kv_pool_sessions{1};
+   };
+ 
+   ~Executor();
+@@ -274,6 +295,31 @@ public:
+       std::uint32_t rollback_depth) const noexcept;
+   [[nodiscard]] std::size_t DeferredScratchBytes() const;
+ 
++  /// FACTHHORIUM (KvShared): makes rows [0, rows) of every K/V and pooled-key
++  /// buffer of the session (trunk and draft) writable, plus a margin. True at
++  /// once when they already are, and always without a pool. When the pool is
++  /// short it asks the reclaim callback to free an idle session, then fails
++  /// with a message that says so. Host only, before the device work that
++  /// writes the rows; never during graph capture.
++  [[nodiscard]] bool EnsureRows(Session& session, std::uint64_t rows,
++                                std::string* error_msg) const;
++  /// Gives the session's pooled device memory back. The caller has settled
++  /// every reader and borrower of its rows (a reset slot); executor-level
++  /// snapshots that still borrow rows are preserved here first.
++  void ReleaseRows(Session& session) const;
++  /// Installed by the server: frees one idle session's pooled rows, false
++  /// when no idle session holds any. Called from EnsureRows on the thread
++  /// that runs the model.
++  void SetKvReclaim(std::function<bool()> reclaim) const;
++  [[nodiscard]] bool KvPooled() const noexcept { return kv_pool_ != nullptr; }
++  /// Pooled device memory the session holds now (0 without a pool).
++  [[nodiscard]] std::size_t PooledBytes(const Session& session) const noexcept;
++  struct KvPoolUse {
++    std::uint64_t budget_bytes{0};
++    std::uint64_t committed_bytes{0};
++  };
++  [[nodiscard]] KvPoolUse KvPoolUsage() const noexcept;
++
+   enum class ForwardMode { kDecode, kVerify, kPrefill };
+   [[nodiscard]] std::unique_ptr<PrefillCheckpoint> MakePrefillCheckpoint(
+       Session& session, std::span<const std::int32_t> tokens,
+@@ -659,6 +705,7 @@ private:
+   mutable std::shared_ptr<SnapshotAllocator> snapshot_allocator_;
+   mutable std::array<std::shared_ptr<void>, 2> checkpoint_storage_;
+   hipStream_t stream_{nullptr};
++  std::shared_ptr<KvPool> kv_pool_;  ///< FACTHHORIUM (KvShared), else null
+   hipEvent_t counts_ready_{nullptr};
+   hipblasHandle_t blas_{nullptr};
+   std::unique_ptr<BlasLt> blaslt_;
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
 index 5dd8e6a..b1ed094 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
@@ -1819,10 +2618,10 @@ index 0000000..d3f0a79
 +}  // namespace qfn_mmq
 diff --git a/src/models/qwen38_flash_next/kv_format.hpp b/src/models/qwen38_flash_next/kv_format.hpp
 new file mode 100644
-index 0000000..ab7c6dd
+index 0000000..2e5cc0b
 --- /dev/null
 +++ b/src/models/qwen38_flash_next/kv_format.hpp
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,55 @@
 +#pragma once
 +
 +// FACTHHORIUM: the attention KV cache row format of this process.
@@ -1854,6 +2653,27 @@ index 0000000..ab7c6dd
 +/// Bytes of one cache row of `kv_width` values (a multiple of 32).
 +inline std::size_t KvRowBytes(std::size_t kv_width) {
 +  return KvQ8() ? kv_width + (kv_width / 16) : kv_width * 2;
++}
++
++/// FACTHHORIUM_KV_SHARED=1: one KV pool of --context rows shared by every
++/// session (llama.cpp's --kv-unified, on device memory). Each session may grow
++/// to --context tokens; together they hold at most that many. A session's K/V
++/// and pooled-key buffers are reserved address space, backed by device memory
++/// in 2 MiB pieces as the chat grows and given back when the slot is reset;
++/// when the pool is full, the server evicts an idle session (executor.cpp
++/// EnsureRows, component_text_cache.cpp ReclaimIdleStorage). Unset keeps the
++/// upstream layout: every session allocates its whole --context at load.
++/// Read once per process.
++inline bool KvShared() {
++  static const bool on = [] {
++    const char* env = std::getenv("FACTHHORIUM_KV_SHARED");
++    const bool set = env != nullptr && env[0] == '1' && env[1] == '\0';
++    std::fprintf(stderr, "FACTHHORIUM_KV_SHARED %d (%s)\n", set ? 1 : 0,
++                 set ? "one KV pool of --context rows for all sessions"
++                     : "each session allocates its whole --context");
++    return set;
++  }();
++  return on;
 +}
 +
 +}  // namespace superroc::models::qwen38_flash_next

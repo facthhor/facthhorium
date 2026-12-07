@@ -138,13 +138,18 @@ def settings_checks():
     check("gsq weights: preset and file", (gsq["preset"], superroc.run_tags(gsq)[0]),
           ("qwen4-gsq-iq3xxs-q8", "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"))
     check("f16 default context", superroc.read_settings(dict(base, FACTHHORIUM_KV="f16"))["context"], 65536)
+    check("one session: own KV, no pool", (s["sessions"], s["kv_shared"]), (1, "off"))
+    two = superroc.read_settings(dict(base, FACTHHORIUM_SESSIONS="2"))
+    check("two sessions share one KV pool by default", (two["sessions"], two["kv_shared"]), (2, "on"))
+    check("the pool can be turned off",
+          superroc.read_settings(dict(base, FACTHHORIUM_SESSIONS="2", FACTHHORIUM_KV_SHARED="off"))["kv_shared"], "off")
     small = superroc.read_settings(dict(base, FACTHHORIUM_CONTEXT="8192"))
     check("small context: default output limit fits", (small["context"], small["max_tokens"]), (8192, 4096))
     for env in ({"FACTHHORIUM_KV": "q4"}, {"FACTHHORIUM_CONTEXT": "1048577"}, {"FACTHHORIUM_DRAFT_DEPTH": "5"},
                 {"FACTHHORIUM_PREFILL_CHUNK": "3000"},
                 {"FACTHHORIUM_CONTEXT": "8192", "FACTHHORIUM_MAX_TOKENS": "8192"}, {"FACTHHORIUM_REASONING": "max"},
                 {"FACTHHORIUM_LORA": "x.gguf"}, {"FACTHHORIUM_PRESET": "xs-q8"},
-                {"FACTHHORIUM_WEIGHTS": "exl3"}):
+                {"FACTHHORIUM_WEIGHTS": "exl3"}, {"FACTHHORIUM_SESSIONS": "5"}, {"FACTHHORIUM_KV_SHARED": "1"}):
         try:
             superroc.read_settings(dict(base, **env))
             check(f"refused {env}", "accepted", "SystemExit")
@@ -192,6 +197,11 @@ def settings_checks():
             check("vision off: no projector", "--mmproj" in text or "mmproj-" in text, False)
             check("depth 0: MTP off, no head mounted", "--speculative off" in text and "mtp-" not in text, True)
             check("f16: no Q8 switch", "FACTHHORIUM_KV_Q8=1" in lean, False)
+            check("one session: no pool switch", "FACTHHORIUM_KV_SHARED=1" in command, False)
+            pooled = superroc.engine_command(superroc.read_settings(dict(base, FACTHHORIUM_SESSIONS="2")), "m", 1, env)
+            check("two sessions: pool switch, --sessions 2, the pool as --context",
+                  ("FACTHHORIUM_KV_SHARED=1" in pooled, "--sessions 2" in " ".join(pooled),
+                   "--context 327680" in " ".join(pooled)), (True, True, True))
             (params / Path(paths["table"]).name).unlink()
             try:
                 superroc.engine_command(superroc.read_settings(base), "m", 1, env)

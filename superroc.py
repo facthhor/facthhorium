@@ -98,9 +98,15 @@ def read_settings(environ):
     vision = choice("FACTHHORIUM_VISION", "on", ("on", "off"))
     effort = choice("FACTHHORIUM_REASONING", "high", EFFORTS)
     context = integer("FACTHHORIUM_CONTEXT", TESTED_CONTEXT[weights, kv], 2048, MAX_CONTEXT)
-    # concurrent execution sessions; Super ROC gives EACH its own --context of KV (SERVER.md), so 2 sessions at
-    # 163840 cost about what 1 session at 327680 does. 1 is the tested default (rati0's 1.4 parallel-chat probe).
+    # concurrent execution sessions (parallel chats). 1 is the default.
     sessions = integer("FACTHHORIUM_SESSIONS", 1, 1, 4)
+    # FACTHHORIUM_KV_SHARED (on by default with 2+ sessions): the sessions share ONE KV pool of FACTHHORIUM_CONTEXT
+    # tokens, like llama.cpp's --kv-unified. Each chat may grow to the whole context; together they hold at most
+    # that much, and a chat that needs more evicts an idle one (its next turn reads its prompt again). The pool's
+    # memory is mapped as chats grow and given back when a session is reset, so small chats leave more RAM free;
+    # it never holds more than the full context. Off, upstream Super ROC: every session allocates its own whole
+    # FACTHHORIUM_CONTEXT at load (2 sessions at 163840 cost what 1 at 327680 does, and no chat passes 163840).
+    shared = choice("FACTHHORIUM_KV_SHARED", "on" if sessions > 1 else "off", ("on", "off"))
     # the default output limit for requests that name none; Super ROC also caps each reply to the room left
     max_tokens = integer("FACTHHORIUM_MAX_TOKENS", min(32768, context // 2), 1, context - 1)
     # MTP proposes this many tokens per step; 2 is the tested depth, 0 turns the drafter off.
@@ -114,6 +120,7 @@ def read_settings(environ):
         "kv": kv,
         "context": context,
         "sessions": sessions,
+        "kv_shared": shared,
         "tested_context": TESTED_CONTEXT[weights, kv],
         "vision": vision,
         "draft_depth": depth,
@@ -126,7 +133,11 @@ def read_settings(environ):
 def run_tags(settings):
     """The weights name, drafter tag and settings note for the run header."""
     drafter = f"mtp-d{settings['draft_depth']}" if settings["draft_depth"] else "none"
-    note = (f"Qwen4 {settings['weights']} on Super ROC, {settings['kv'].upper()} KV, vision {settings['vision']}, "
+    pool = ""
+    if settings.get("sessions", 1) > 1 or settings.get("kv_shared") == "on":
+        pool = (f", {settings.get('sessions', 1)} sessions "
+                f"{'sharing one KV pool' if settings.get('kv_shared') == 'on' else 'with a KV cache each'}")
+    note = (f"Qwen4 {settings['weights']} on Super ROC, {settings['kv'].upper()} KV{pool}, vision {settings['vision']}, "
             f"reasoning {settings['effort']}, max_tokens {settings['max_tokens']}, "
             f"prefill chunk {settings['prefill_chunk']}")
     return Path(files(settings)["model"]).name, drafter, note
@@ -172,6 +183,8 @@ def engine_command(settings, model_id, port, environ):
     }
     if settings["kv"] == "q8":
         engine_env["FACTHHORIUM_KV_Q8"] = "1"
+    if settings.get("kv_shared") == "on":
+        engine_env["FACTHHORIUM_KV_SHARED"] = "1"
     speculative = (["--speculative", "mtp", "--mtp-model", inside["mtp"], "--draft-tokens", str(settings["draft_depth"])]
                    if settings["draft_depth"] else ["--speculative", "off"])
     return [

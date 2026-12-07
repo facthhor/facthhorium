@@ -25,8 +25,8 @@ MODEL_ID = "qwen4-35b-a3b"
 #   gsq-iq3xxs  ISTA-DASLab's GSQ-RCO IQ3_XXS (3.25 bpw, per-layer i-quant experts), the default since
 #               v0.5.2-preview: 2.4 GiB less GPU memory than UD-IQ4_XS at the same context, about the same decode
 #               speed, +1.8% wikitext perplexity. Its shard 2 is Unsloth's IQ4_NL table under the GSQ name (the
-#               same checkpoint tensor; ISTA ships it at BF16, 41 GB, which Super ROC reads at twice the disk
-#               bytes per token, or at Q8_0, which Super ROC does not read).
+#               same checkpoint tensor; ISTA ships it at BF16, 41 GB, or at Q8_0, 22 GB, which Super ROC does not
+#               read; a Q8_0 test build scored the same wikitext perplexity as the IQ4_NL table, within noise).
 #   ud-iq4xs    Unsloth's UD-IQ4_XS, the v0.5.1-preview weights.
 WEIGHTS = {
     "gsq-iq3xxs": {

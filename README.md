@@ -107,7 +107,7 @@ Relay diagnostics and timing records go to `llama-server.log` in the log directo
 
 Drafts come from ggml-org's Q8_0 MTP head; the UD-IQ4_XS file's own MTP block drafted 4-11% slower.
 
-Setup (Linux, podman with access to `/dev/kfd` and `/dev/dri`). Build the engine and its runtime image, which installs `runtime/superroc`, then fetch the model's two shards (the model and its per-layer n-gram table), the MTP head and the BF16 projector (Super ROC reads only the BF16 one). Both trunks read the same n-gram table, Unsloth's IQ4_NL copy of the checkpoint tensor; for GSQ it is saved under the GSQ shard-2 name (ISTA-DASLab ships it at BF16, 41 GB, which Super ROC reads at twice the disk bytes per token, or at Q8_0, which Super ROC does not read). The table is looked up from disk per token and takes no GPU memory.
+Setup (Linux, podman with access to `/dev/kfd` and `/dev/dri`). Build the engine and its runtime image, which installs `runtime/superroc`, then fetch the model's two shards (the model and its per-layer n-gram table), the MTP head and the BF16 projector (Super ROC reads only the BF16 one). Both trunks read the same n-gram table, Unsloth's IQ4_NL copy of the checkpoint tensor; for GSQ it is saved under the GSQ shard-2 name. ISTA-DASLab ships the table at BF16 (41 GB) or Q8_0 (22 GB, which Super ROC does not read). With a small reader change, the Q8_0 table scored the same wikitext perplexity as the IQ4_NL one, within noise (-0.6% to +0.14%, mixed), so the 11.5 GB table is the one to fetch. Super ROC reads one 4 KiB disk page per table row whatever the format. The table is looked up from disk per token and takes no GPU memory.
 
 ```sh
 ./superroc/build.sh

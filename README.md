@@ -2,7 +2,9 @@
 
 Facthhorium runs Inkling 2 Mini on AMD GPUs with Loom, and Qwen4-35B-A3B with a patched Super ROC. It was tested on the Radeon 8060S (gfx1151).
 
-This is v0.5.2-preview, a pre-release. Qwen4 (`FACTHHORIUM_MODEL=qwen4`) now runs ISTA-DASLab's [GSQ-RCO IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) weights by default: 2.4 GiB less GPU memory than Unsloth's UD-IQ4_XS at the same context, about the same decode speed after new i-quant expert kernels (70-81 tokens/s on short replies), and 0.6-1.8% higher wikitext perplexity. The memory goes to context: the default is now 327,680 tokens (was 225,280), which leaves about 4 GiB of system memory on a 32 GB machine, and retrieval found all 4 facts at 318,054 tokens. The model's own window is a native 1,048,576 tokens (no RoPE scaling), and `FACTHHORIUM_CONTEXT` now accepts up to that. `FACTHHORIUM_WEIGHTS=ud-iq4xs` keeps the v0.5.1 weights. Inkling 2 Mini is unchanged. See [Qwen4 on Super ROC](#qwen4-on-super-roc).
+This is v0.5.3-preview, a pre-release. Qwen4 (`FACTHHORIUM_MODEL=qwen4`) can serve two chats at once from one shared KV pool, like llama.cpp's `--kv-unified`: with `FACTHHORIUM_SESSIONS=2` the sessions share the whole `FACTHHORIUM_CONTEXT` (327,680 tokens by default), so one chat can use all of it while the other is small, instead of each session getting a fixed half. The pool's memory is mapped as chats grow and given back when a session is reset, so after load 3.9 GiB more system memory is free than with v0.5.2's two fixed sessions of 163,840, and with the pool full it uses no more. Decode and prefill speed are unchanged. When the chats together need more than the pool, an idle chat is evicted, and its next turn reads its prompt again; if both are running, the request that needs more fails with "KV pool is full". `FACTHHORIUM_KV_SHARED=off` keeps v0.5.2's fixed sessions. Inkling 2 Mini is unchanged. See [Parallel chats](#parallel-chats-and-the-shared-kv-pool).
+
+v0.5.2-preview: Qwen4 (`FACTHHORIUM_MODEL=qwen4`) now runs ISTA-DASLab's [GSQ-RCO IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) weights by default: 2.4 GiB less GPU memory than Unsloth's UD-IQ4_XS at the same context, about the same decode speed after new i-quant expert kernels (70-81 tokens/s on short replies), and 0.6-1.8% higher wikitext perplexity. The memory goes to context: the default is now 327,680 tokens (was 225,280), which leaves about 4 GiB of system memory on a 32 GB machine, and retrieval found all 4 facts at 318,054 tokens. The model's own window is a native 1,048,576 tokens (no RoPE scaling), and `FACTHHORIUM_CONTEXT` now accepts up to that. `FACTHHORIUM_WEIGHTS=ud-iq4xs` keeps the v0.5.1 weights. Inkling 2 Mini is unchanged. See [Qwen4 on Super ROC](#qwen4-on-super-roc).
 
 v0.5.1-preview: It adds a second model on a second engine: `FACTHHORIUM_MODEL=qwen4` serves Qwen4-35B-A3B (Unsloth's UD-IQ4_XS) with its own kernels, a patched [Super ROC](https://github.com/kingjones30/superroc) in a ROCm 7.2.4 container, behind the same relay; Inkling 2 Mini and its Loom programs are unchanged. With a Q8 KV cache added to Super ROC it holds a 225,280-token context with vision and MTP drafting on a 32 GB machine, decodes at 73-87 tokens/s on short replies and prefills about 1,170 tokens/s at 117K-179K tokens (see [Qwen4 on Super ROC](#qwen4-on-super-roc)). For Inkling, v0.5.1 skips dead verify rows in the UD-IQ4_XS coda experts too, sets Loom's memory budget from `FACTHHORIUM_MEMORY`, logs why a turn missed the prefix cache, and keeps a slot "save" in place for rati0's model_yield (park and restore instead of unload).
 
@@ -100,7 +102,7 @@ Relay diagnostics and timing records go to `llama-server.log` in the log directo
 
 ## Qwen4 on Super ROC
 
-`FACTHHORIUM_MODEL=qwen4` serves Qwen4-35B-A3B instead of Inkling 2 Mini, on a separate engine with its own kernels: [Super ROC](https://github.com/kingjones30/superroc) 0.22.2 (MIT) with `superroc/facthhorium-qwen4.patch`, run in a ROCm 7.2.4 container (podman) behind the same relay. The patch lets Super ROC read two llama.cpp GGUFs and adds a Q8 KV cache: int8 values with one FP16 scale per 32, 544 bytes per 512-value row instead of 1,024 (12.35 KiB per token of context). `FACTHHORIUM_WEIGHTS` picks the trunk:
+`FACTHHORIUM_MODEL=qwen4` serves Qwen4-35B-A3B instead of Inkling 2 Mini, on a separate engine with its own kernels: [Super ROC](https://github.com/kingjones30/superroc) 0.22.2 (MIT) with `superroc/facthhorium-qwen4.patch`, run in a ROCm 7.2.4 container (podman) behind the same relay. The patch lets Super ROC read two llama.cpp GGUFs, adds a Q8 KV cache (int8 values with one FP16 scale per 32, 544 bytes per 512-value row instead of 1,024; 12.35 KiB per token of context) and lets parallel sessions share one KV pool (see [Parallel chats](#parallel-chats-and-the-shared-kv-pool)). `FACTHHORIUM_WEIGHTS` picks the trunk:
 
 - `gsq-iq3xxs` (default): ISTA-DASLab's [GSQ-RCO IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (Apache-2.0), 3.25 bits per weight. A gradient-based search picked a type per tensor: IQ1_M to IQ3_S for the routed experts, IQ4_XS to Q8_0 for the dense tensors. The patch decodes all of these, repacks the one IQ1_M layer to Q6_K exactly when it loads, and keeps the BF16 token embedding exact. 327,680 tokens of context fit with vision and MTP drafting and leave about 4 GiB of system memory.
 - `ud-iq4xs`: Unsloth's UD-IQ4_XS (IQ4_XS experts, Q6_K and Q5_K tensors), the v0.5.1 weights: 225,280 tokens leave about 2 GiB.
@@ -140,6 +142,8 @@ SHA-256: GSQ shard 1 `187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3
 | `FACTHHORIUM_SUPERROC_BIN` | the engine binary | `runtime/superroc` |
 | `FACTHHORIUM_SUPERROC_IMAGE` | the runtime image | `localhost/facthhorium-superroc:rocm7.2.4` |
 | `FACTHHORIUM_SUPERROC_CONTAINER` | the container name; a container left by a killed run is removed at start | `facthhorium-qwen4` |
+| `FACTHHORIUM_SESSIONS` | chats Super ROC runs at once, 1 to 4 | 1 |
+| `FACTHHORIUM_KV_SHARED` | `on`: the sessions share one KV pool of `FACTHHORIUM_CONTEXT` tokens; `off`: each session holds its own `FACTHHORIUM_CONTEXT` | `on` with 2 or more sessions |
 
 `FACTHHORIUM_PRESET` and `FACTHHORIUM_LORA` are Inkling settings and are refused with `qwen4`. The served model id is `qwen4-35b-a3b` (`RATI0_LOOM_MODEL_ID` overrides it); any requested model name is accepted. Super ROC's output goes to `facthhorium-superroc.log`, the relay's lines and speed records to `llama-server.log`, as for Inkling.
 
@@ -169,6 +173,31 @@ The v0.5.1-preview measurements of UD-IQ4_XS, on 2026-12-06 with desktop applica
 All 4 retrieval facts were found at 28,912 tokens (twice), 116,612 and 178,998 tokens; 4/4 vision checks and the tool call passed. Against an FP16 cache, Q8 raised wikitext perplexity by 0.14-0.6% (2K and 8K prefill, token-by-token decode) with the same share of top-1 hits.
 
 The relay talks HTTP/1.0 to Super ROC, which then streams the close-delimited SSE the relay times and frames, and sends Super ROC's context refusal ("prompt has N tokens but the context is C") on in llama.cpp's words, which Pi answers by compacting. Super ROC cannot write a conversation out or return its weights while keeping it, so slot actions (`/slots/N?action=save|park|restore`) answer 501 and a caller such as rati0's model_yield unloads the model; the next request reads the conversation again, about 85 s per 100,000 tokens. Stopping the server stops the container; if the server is killed, a small supervisor process stops it.
+
+### Parallel chats and the shared KV pool
+
+`FACTHHORIUM_SESSIONS=2` runs two chats at once. Without the pool, as in Super ROC upstream, each session allocates its whole context when the model loads, so two sessions of 163,840 tokens cost what one of 327,680 does, and neither chat can pass 163,840. With `FACTHHORIUM_KV_SHARED` (on by default with two or more sessions) the sessions share one pool of `FACTHHORIUM_CONTEXT` tokens, like llama.cpp's `--kv-unified`:
+
+- Each chat may grow to the whole context; together they hold at most that many tokens.
+- A session's K, V and pooled-key buffers are reserved address space, backed by GPU memory in 2 MiB pieces as its chat grows (HIP virtual memory). When a session is reset for another chat, its pieces go back to the pool. The pool never maps more than one full context, so it never uses more memory than two fixed sessions of half the context.
+- When a chat needs more than the pool has left, the server evicts the idle chat, the least recently used one first. The evicted chat is not lost: its next turn reads its prompt again, about 85 s per 100,000 tokens. If the other chat is running and cannot be evicted, the request fails with `kv_pool_full` and a message saying so ("KV pool is full: ...; retry when one of them finishes").
+- Admission counts each session's share of the pool, and of the image rows, as for fixed sessions.
+
+The kernels are unchanged: rows keep their positions in one contiguous range per buffer. 2 MiB pieces matter on gfx1151. With 512 KiB or 1 MiB pieces, random reads of 544-byte K/V rows ran 30% slower than from ordinary allocations; with 2 MiB pieces at 2 MiB alignment they ran as fast. Mapping a piece takes about 0.07 ms, so a 100,000-token prompt maps about 1.2 GiB in under 0.1 s of its 85 s.
+
+Measured on 2026-12-07 (GSQ, Q8 KV, MTP depth 2, vision on; details in `verification/v0.5.3-preview.md`), v0.5.2's two fixed sessions of 163,840 against two sessions sharing a 327,680 pool, same session:
+
+| | v0.5.2: 2 x 163,840 | v0.5.3: 2 share 327,680 |
+|---|---:|---:|
+| Longest chat | 163,840 tokens | 327,680 tokens |
+| System memory available after load | 4.4-4.6 GiB | 8.3-8.4 GiB |
+| Lowest during the runs | 4.0 GiB (small chats) | 4.1 GiB (a 284,307-token chat beside a 27,217-token one) |
+| Prefill, 7,664 / 30,802-token prompt | 1,378 / 1,385 tokens/s | 1,391 / 1,371 tokens/s |
+| Decode, greedy 700-token replies (code / prose / math / list / after a 7,192-token prompt; alternating rounds after the first) | 65.3 / 63.2 / 69.4 / 62.8 / 66.1-66.3 tokens/s | 65.4-65.6 / 63.0-63.1 / 69.5 / 62.8 / 66.1-66.2 tokens/s |
+| Prefill, 7,192-token prompt | 1,176-1,186 tokens/s | 1,180-1,191 tokens/s |
+| Decode, two chats at once (sum, alternating rounds) | 92.6-100.0 tokens/s | 92.3-96.6 tokens/s, within 1.2% of the rounds around it |
+
+Retrieval found all 4 facts at 230,469 tokens and again after the chat grew to 284,212, with a second chat holding 18,566 tokens. On a 65,536-token pool, idle chats were evicted four times as others grew (a chat asked again after its eviction gave the same answer), two new 36K prompts sent together ended with one answered and one refused with `kv_pool_full`, and the server kept serving.
 
 ## LoRA adapters
 
@@ -219,6 +248,7 @@ Per task DFlash2 is still slower on far-context copying at 8K (-11%) and 16K (-9
 
 Planned before v0.5.0 and for a public release:
 
+- Qwen4's shared KV pool: three and four sessions are untested; a request refused because the running chats fill the pool could wait for one of them instead of failing; restoring a conversation from host memory into the pool (Super ROC's component cache, off at Facthhorium's 32 MiB cache budget) is untested.
 - Qwen4: keep a conversation across a model_yield (Super ROC's component-cache snapshots need pinned memory, which the container's default 8 MiB memlock limit refuses; a raised limit or a native build would allow rewinds and restores); run without the container once the host's ROCm matches 7.2; MTP depths 1 and 3, FP16 above 65,536 tokens and requests above 318,054 tokens are untested; a native IQ1_M tile instead of the Q6_K repack (0.3 GB on GSQ IQ3_XXS); the GSQ IQ2_S, Q2_K_XL and IQ3_S builds are untested.
 
 - Make the engine ready for public use, possibly under a new name: full customization from one place (presets, drafter choice and depth, context, prefill chunk, LoRA on/off and scale, vision, output limit) with clear defaults and validation, and setup that fetches what a preset needs.

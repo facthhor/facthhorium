@@ -177,6 +177,9 @@ def settings_checks():
             command = superroc.engine_command(superroc.read_settings(base), "qwen4-35b-a3b", 9999, env)
             text = " ".join(command)
             check("command: Q8 KV switch", "FACTHHORIUM_KV_Q8=1" in command, True)
+            check("command: v0.6 switches", all(f in command for f in (
+                "SUPERROC_RECIPE=family", "FACTHHORIUM_MTP_SAMPLED_LIVE=1", "FACTHHORIUM_IQ_F16=1",
+                "SUPERROC_FN_KQ_DENSE=0", "SUPERROC_FN_KQ_EXPERTS=0", "LFN_PREFILL_CHUNK=4096")), True)
             check("command: mounts real paths, not the symlinks", f"{real}/mtp-Qwen4-35B-A3B-Q8_0-1207.gguf:" in text, True)
             paths = superroc.files(superroc.read_settings(base))
             check("command: both shards in /models",
@@ -186,6 +189,10 @@ def settings_checks():
             check("gsq: Unsloth's table mounted under the GSQ shard-2 name",
                   f"{real}/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf:"
                   "/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf:ro" in gsq_text, True)
+            ud_command = superroc.engine_command(
+                superroc.read_settings(dict(base, FACTHHORIUM_WEIGHTS="ud-iq4xs")), "m", 1, env)
+            check("ud: keeps the Q8_1 expert tiles (F16 route untested there)",
+                  any(f.startswith("FACTHHORIUM_IQ_F16") for f in ud_command), False)
             check("gsq: its own shard 1", "/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf:ro" in gsq_text
                   and "-m /models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" in gsq_text, True)
             check("command: MTP depth 2", "--draft-tokens 2" in text and "--speculative mtp" in text, True)

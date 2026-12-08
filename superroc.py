@@ -193,6 +193,12 @@ def engine_command(settings, model_id, port, environ):
         "SUPERROC_FN_KQ_DENSE": "0",
         "SUPERROC_FN_KQ_EXPERTS": "0",
     }
+    if settings["weights"] == "gsq-iq3xxs":
+        # GSQ's routed experts (i-quants, Q4_K-Q6_K) read prompts on the F16 matrix-core kernel (the patch's
+        # FACTHHORIUM_IQ_F16): +9% prefill at 32K, +13% at 98K. Per token it tracks the experts computed exactly in
+        # F32 more closely than the Q8_1 tiles do (verification/v0.6.0-preview.md). Decode is unchanged. Untested
+        # on the UD-IQ4_XS trunk, which keeps the Q8_1 tiles.
+        engine_env["FACTHHORIUM_IQ_F16"] = "1"
     if settings["kv"] == "q8":
         engine_env["FACTHHORIUM_KV_Q8"] = "1"
     if settings.get("kv_shared") == "on":

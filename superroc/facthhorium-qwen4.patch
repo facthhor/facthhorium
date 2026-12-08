@@ -835,10 +835,53 @@ index 15fd254..0db5c69 100644
        }
      }
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
-index 6e2267f..efe3595 100644
+index 6e2267f..824f2e3 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
-@@ -360,6 +360,12 @@ WeightType SmallType(GgmlType type) {
+@@ -129,6 +129,42 @@ bool KqDense() {
+ bool IsKqDown(GgmlType t) {
+   return t == GgmlType::kQ4_K || t == GgmlType::kQ6_K;
+ }
++/// Facthhorium: FACTHHORIUM_IQ_F16=1 (default off) runs wide batches of
++/// GSQ-RCO's routed experts (IQ2_XXS..IQ4_XS, Q4_K, Q5_K, Q6_K, any mix per
++/// projection) on the K-quant F16 matrix-core kernel instead of the Q8_1
++/// tiles. F16 activations and F32 accumulation: not exact against the Q8_1
++/// route; quality gated.
++bool IqF16() {
++  static const bool on = [] {
++    const char* e = std::getenv("FACTHHORIUM_IQ_F16");
++    return e != nullptr && e[0] == '1' && e[1] == '\0';
++  }();
++  return on;
++}
++/// FACTHHORIUM_EXPERT_REF=1: the F32 reference experts (RefExperts).
++bool ExpertRef() {
++  static const bool on = [] {
++    const char* e = std::getenv("FACTHHORIUM_EXPERT_REF");
++    return e != nullptr && e[0] == '1' && e[1] == '\0';
++  }();
++  return on;
++}
++bool IsIqF16Type(GgmlType t) {
++  switch (t) {
++    case GgmlType::kQ4_K:
++    case GgmlType::kQ5_K:
++    case GgmlType::kQ6_K:
++    case GgmlType::kIQ2_XXS:
++    case GgmlType::kIQ2_XS:
++    case GgmlType::kIQ2_S:
++    case GgmlType::kIQ3_XXS:
++    case GgmlType::kIQ3_S:
++    case GgmlType::kIQ4_XS:
++      return true;
++    default:
++      return false;
++  }
++}
+ /// SUPERROC_FN_KQ_DOWN_REG (default on; =0 keeps every K-quant down expert
+ /// on 128-token tiles): on wide batches an expert of at most 64 rows runs
+ /// its down projection on the register-weight kernel. The same bits.
+@@ -360,6 +396,12 @@ WeightType SmallType(GgmlType type) {
    }
  }
  
@@ -851,7 +894,7 @@ index 6e2267f..efe3595 100644
  // kVecBatch lives in executor.hpp (the MakePrefillCheckpoint max_tail
  // default names it); kPairTailRows is the pair capture's widened tail.
  
-@@ -383,6 +389,20 @@ bool LateCheckpointEnabled() {
+@@ -383,6 +425,20 @@ bool LateCheckpointEnabled() {
  bool IsDenseKQuant(GgmlType t) {
    return t == GgmlType::kQ4_K || t == GgmlType::kQ5_K || t == GgmlType::kQ6_K;
  }
@@ -872,7 +915,7 @@ index 6e2267f..efe3595 100644
  
  bool IsFp4(GgmlType t) {
    return t == GgmlType::kQ4_0_ROCMFP4 || t == GgmlType::kQ4_0_ROCMFP4_FAST;
-@@ -523,6 +543,73 @@ void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
+@@ -523,6 +579,73 @@ void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
  
  }  // namespace
  
@@ -946,7 +989,7 @@ index 6e2267f..efe3595 100644
  namespace {
  constexpr std::uint64_t kSnapshotReuseBytes = 8ULL << 20;
  // Device memory kept free beyond the executor's own lazy scratch, for the
-@@ -1036,6 +1123,17 @@ Session::~Session() {
+@@ -1036,6 +1159,17 @@ Session::~Session() {
    for (void* p : allocations_) {
      (void)hipFree(p);
    }
@@ -964,7 +1007,7 @@ index 6e2267f..efe3595 100644
  }
  
  void Session::RestoreVisionLayout(const qwen::vision::RopeLayout& layout,
-@@ -1625,6 +1723,33 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
+@@ -1625,6 +1759,33 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
    if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
      return nullptr;
    }
@@ -998,7 +1041,7 @@ index 6e2267f..efe3595 100644
    if (!Check(hipEventCreateWithFlags(&e->counts_ready_, hipEventDisableTiming),
               "expert counts event", error_msg)) {
      return nullptr;
-@@ -2052,6 +2177,32 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -2052,6 +2213,32 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
    s->attention_.resize(c.num_layers);
    auto& a = s->allocations_;
    const std::size_t kv_row = c.AttentionKvDim();
@@ -1031,7 +1074,7 @@ index 6e2267f..efe3595 100644
    const std::size_t conv_elems =
        static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
    const std::size_t state_elems = static_cast<std::size_t>(c.ssm_num_v_heads) *
-@@ -2064,20 +2215,13 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -2064,20 +2251,13 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
        l.state = Alloc<float>(a, state_elems, error_msg, &s->allocated_bytes_);
      } else {
        auto& at = s->attention_[il];
@@ -1056,7 +1099,7 @@ index 6e2267f..efe3595 100644
      }
    }
    if (c.ple_layer >= 0) {
-@@ -2090,18 +2234,12 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -2090,18 +2270,12 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
      s->mtp_.target_hidden = Alloc<float>(
          a, static_cast<std::size_t>(options_.max_speculative) * c.HcDim(),
          error_msg, &s->allocated_bytes_);
@@ -1078,7 +1121,7 @@ index 6e2267f..efe3595 100644
      s->mtp_.h = Alloc<float>(a, c.HcDim(), error_msg, &s->allocated_bytes_);
      if (!model_->draft_output().empty()) {
        s->mtp_.draft_rows = Alloc<std::uint8_t>(
-@@ -2116,6 +2254,21 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -2116,6 +2290,21 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
        return nullptr;
      }
    }
@@ -1100,7 +1143,7 @@ index 6e2267f..efe3595 100644
    // The zero fills above run on the null stream; nothing may read the new
    // buffers until they have landed.
    if (!Check(hipDeviceSynchronize(), "session init", error_msg)) {
-@@ -2258,8 +2411,15 @@ std::size_t Executor::SessionBytes(
+@@ -2258,8 +2447,15 @@ std::size_t Executor::SessionBytes(
        std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
    const std::size_t ple =
        c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
@@ -1117,7 +1160,7 @@ index 6e2267f..efe3595 100644
    const std::size_t index =
        std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
            c.indexer_head_dim * sizeof(float) +
-@@ -2288,6 +2448,150 @@ std::size_t Executor::SessionBytes(
+@@ -2288,6 +2484,150 @@ std::size_t Executor::SessionBytes(
                : 0);
  }
  
@@ -1268,7 +1311,7 @@ index 6e2267f..efe3595 100644
  std::size_t Executor::DeferredScratchBytes() const {
    const auto& c = config();
    std::size_t bytes = batch_logits_ == nullptr
-@@ -2435,7 +2739,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
+@@ -2435,7 +2775,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
      }
      return true;
    }
@@ -1277,7 +1320,7 @@ index 6e2267f..efe3595 100644
        w.experts == 1 && w.cols == q.k && q.n > 0 && q.n <= kVecBatch &&
        w.cols % 256 == 0) {
      if (qfn_mmq_kquant_dense_vec_preq(static_cast<int>(w.type), w.data, q.data,
-@@ -2790,8 +3094,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
+@@ -2790,8 +3130,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
    }
    // Qwen4 Q4_K_M dense Q4_K/Q5_K projections: the vendored mmvq kernel on
    // narrow batches, mmq tiles on wide ones.
@@ -1287,7 +1330,7 @@ index 6e2267f..efe3595 100644
      if (n_tokens == 0) {
        return true;
      }
-@@ -3492,6 +3795,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
+@@ -3492,6 +3831,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
        case GgmlType::kQ6_K:  // Qwen4 Q4_K_M down experts
          rc = qfn_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
@@ -1298,7 +1341,7 @@ index 6e2267f..efe3595 100644
        case GgmlType::kQ5_1:
          rc = qfn_mmq_q5_1_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
-@@ -3499,6 +3806,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
+@@ -3499,6 +3842,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
          rc = qfn_mmq_q8_0_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
        default:
@@ -1309,7 +1352,7 @@ index 6e2267f..efe3595 100644
          break;
      }
    }
-@@ -3515,9 +3826,17 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
+@@ -3515,9 +3862,17 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                              std::string* error_msg) const {
    const bool same_shape = a.type == b.type && a.rows == b.rows &&
                            a.cols == b.cols && a.experts == b.experts;
@@ -1328,7 +1371,7 @@ index 6e2267f..efe3595 100644
      // The shared expert quantized the same rows (or their producer did).
      const void* ready = ReadyQ8(x, n_tokens, a.cols);
      if ((ready != nullptr
-@@ -4283,6 +4602,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
+@@ -4283,6 +4638,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
          !projections_ready && n_tokens >= kWidePrefillRows &&
          n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
          !FnInt4Applies(l.attn_qkv, n_tokens) && l.attn_qkv.rows == 13312 &&
@@ -1336,7 +1379,195 @@ index 6e2267f..efe3595 100644
          l.attn_qkv.cols == 2560 && c.num_heads == 24 && c.num_kv_heads == 2 &&
          c.head_dim == 256 && c.rotary_dim == 64;
      if (fused_projection) {
-@@ -5421,6 +5741,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
+@@ -4662,6 +5018,134 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
+ }
+ 
+ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
++  return StockWmmaExperts(l, n_tokens) || IqF16Experts(l, n_tokens);
++}
++
++bool Executor::IqF16Experts(const DeviceLayer& l,
++                            std::uint32_t n_tokens) const {
++  if (!IqF16() || !ExpertMatrixRows(n_tokens) ||
++      StockWmmaExperts(l, n_tokens)) {
++    return false;
++  }
++  return IqRoutedTypes(l);
++}
++
++bool Executor::IqRoutedTypes(const DeviceLayer& l) const {
++  const Config& c = config();
++  const auto ok = [&](const DeviceTensor& w, std::size_t m, std::size_t k) {
++    return IsIqF16Type(w.type) && w.experts == c.num_experts &&
++           w.row_group <= 1 && w.rows == m && w.cols == k &&
++           superroc_kq_routed_supported(static_cast<int>(w.type), 64, m, k) !=
++               0;
++  };
++  return ok(l.ffn_gate_exps, c.expert_ff, c.hidden_size) &&
++         ok(l.ffn_up_exps, c.expert_ff, c.hidden_size) &&
++         ok(l.ffn_down_exps, c.hidden_size, c.expert_ff) &&
++         c.expert_ff % 8 == 0;
++}
++
++bool Executor::RefExperts(const DeviceLayer& l,
++                          std::uint32_t n_tokens) const {
++  return ExpertRef() && ExpertMatrixRows(n_tokens) &&
++         !WmmaExperts(l, n_tokens) && IqRoutedTypes(l);
++}
++
++bool Executor::RefProjections(const DeviceLayer& l, const float* x,
++                              std::uint32_t n_tokens,
++                              std::string* error_msg) const {
++  const Config& c = config();
++  const std::uint32_t used = ActiveExperts();
++  const std::uint32_t slots = n_tokens * used;
++  static bool said = false;
++  if (!said) {
++    said = true;
++    std::fprintf(stderr,
++                 "FACTHHORIUM_EXPERT_REF on (routed experts in F32 "
++                 "throughout: a reference, slow)\n");
++  }
++  RoutedCompact(s_.ids, s_.expert_counts, s_.routed_bounds, s_.routed_cursors,
++                s_.rows_token, s_.rows_slot, n_tokens, used, c.num_experts,
++                stream_);
++  const bool wide = routed_pair_tiles_ != 0;
++  const std::int32_t* tiles =
++      s_.routed_tiles + (wide ? routed_pair_offset_ : 0U);
++  const std::uint32_t n_tiles = wide ? routed_pair_tiles_ : routed_n_tiles_;
++  const std::uint32_t tile_rows = wide ? 128U : routed_tile_rows_;
++  const auto proj = [&](const DeviceTensor& w, const float* in,
++                        const std::int32_t* rows_in, float* out,
++                        std::size_t m, std::size_t k) {
++    return superroc_kq_routed_ref_f32(static_cast<int>(w.type), w.data, in,
++                                      tiles, n_tiles, tile_rows,
++                                      s_.routed_bounds, rows_in, s_.rows_slot,
++                                      out, m, k, stream_) == 0;
++  };
++  // As GatedExperts + Experts: gate and up rows per slot, SwiGLU into the
++  // gate rows, down from them.
++  if (!proj(l.ffn_gate_exps, x, s_.rows_token, s_.gate_e, c.expert_ff,
++            c.hidden_size) ||
++      !proj(l.ffn_up_exps, x, s_.rows_token, s_.up_e, c.expert_ff,
++            c.hidden_size)) {
++    AssignError(error_msg, "reference expert gate/up failed");
++    return false;
++  }
++  Swiglu(s_.gate_e, s_.up_e, static_cast<std::size_t>(slots) * c.expert_ff,
++         stream_);
++  if (!proj(l.ffn_down_exps, s_.gate_e, s_.rows_slot, s_.down_e,
++            c.hidden_size, c.expert_ff)) {
++    AssignError(error_msg, "reference expert down failed");
++    return false;
++  }
++  return true;
++}
++
++bool Executor::IqF16Projections(const DeviceLayer& l, const __half* x_half,
++                                __half* up_half, std::uint32_t slots,
++                                std::string* error_msg) const {
++  const Config& c = config();
++  static bool said = false;
++  if (!said) {
++    said = true;
++    std::fprintf(stderr,
++                 "FACTHHORIUM_IQ_F16 on (routed i-quant experts on the F16 "
++                 "matrix-core route; first layer types %d/%d/%d)\n",
++                 static_cast<int>(l.ffn_gate_exps.type),
++                 static_cast<int>(l.ffn_up_exps.type),
++                 static_cast<int>(l.ffn_down_exps.type));
++  }
++  // The tiles RouteHints listed: 128-token tiles on wide batches (each
++  // expert's weights decoded once per 128 rows), else the one list.
++  const bool wide = routed_pair_tiles_ != 0;
++  const std::int32_t* tiles =
++      s_.routed_tiles + (wide ? routed_pair_offset_ : 0U);
++  const std::uint32_t n_tiles = wide ? routed_pair_tiles_ : routed_n_tiles_;
++  const std::uint32_t tile_rows = wide ? 128U : routed_tile_rows_;
++  auto* gate_half = reinterpret_cast<__half*>(s_.gate_e);
++  const auto proj = [&](const DeviceTensor& w, const __half* in,
++                        const std::int32_t* rows_in, __half* out,
++                        std::size_t m, std::size_t k) {
++    return superroc_kq_routed_f16(static_cast<int>(w.type), w.data, in, tiles,
++                                  n_tiles, tile_rows, s_.routed_bounds,
++                                  rows_in, s_.rows_slot, out, m, k,
++                                  stream_) == 0;
++  };
++  if (!proj(l.ffn_gate_exps, x_half, s_.rows_token, gate_half, c.expert_ff,
++            c.hidden_size) ||
++      !proj(l.ffn_up_exps, x_half, s_.rows_token, up_half, c.expert_ff,
++            c.hidden_size) ||
++      superroc_swiglu_f16(gate_half, up_half,
++                          static_cast<std::size_t>(slots) * c.expert_ff,
++                          stream_) != 0 ||
++      !proj(l.ffn_down_exps, up_half, s_.rows_slot,
++            reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
++            c.expert_ff)) {
++    AssignError(error_msg, "routed i-quant F16 experts failed");
++    return false;
++  }
++  return true;
++}
++
++bool Executor::StockWmmaExperts(const DeviceLayer& l,
++                                std::uint32_t n_tokens) const {
+   const Config& c = config();
+   // FP4 (100/101) needs no superblock multiple, just k % 64. The test
+   // mirrors the MoeExperts fp4_f16 computation (fp4_all plus row gates).
+@@ -4905,6 +5389,11 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+     // Large batches pair the gate/up projections and apply SwiGLU without
+     // materializing the gate. Smaller buckets favor separate projections.
+     auto* up_half = reinterpret_cast<__half*>(s_.up_e);
++    // Facthhorium: GSQ-RCO's i-quant experts (FACTHHORIUM_IQ_F16).
++    const bool iq_f16 = IqF16Experts(l, n_tokens);
++    if (iq_f16 && !IqF16Projections(l, x_half, up_half, slots, error_msg)) {
++      return false;
++    }
+     WeightType gate_type = WeightType::kQ4_K;
+     if (l.ffn_gate_exps.type == GgmlType::kQ5_K) {
+       gate_type = WeightType::kQ5_K;
+@@ -4914,7 +5403,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+       gate_type = WeightType::kQ4_0_ROCMFP4_FAST;
+     }
+     const bool gated_ok =
+-        routed_mixed_
++        iq_f16 ||
++        (routed_mixed_
+             ? RoutedMappedGatedF16Gemm(
+                   l.ffn_gate_exps.data, l.ffn_up_exps.data, gate_type, x_half,
+                   s_.routed_tiles + routed_pair_offset_, routed_pair_blocks_,
+@@ -4939,7 +5429,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+                              routed_tile_rows_, s_.routed_bounds, s_.rows_token,
+                              s_.rows_slot, s_.gate_e, nullptr, up_half,
+                              c.expert_ff, c.hidden_size, stream_,
+-                             static_cast<int>(l.ffn_gate_exps.row_group)));
++                             static_cast<int>(l.ffn_gate_exps.row_group))));
+     if (!gated_ok) {
+       AssignError(error_msg, "routed F16 gate/up GEMM failed");
+       return false;
+@@ -4959,7 +5449,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+     const bool wide_down = routed_64_tiles_ != 0;
+     // The down projection's rows are F16 too: the epilogue reads half the
+     // bytes of the largest routed intermediate.
+-    if (IsKqDown(l.ffn_down_exps.type)) {
++    if (iq_f16) {
++      // IqF16Projections wrote s_.down_e.
++    } else if (IsKqDown(l.ffn_down_exps.type)) {
+       // Stock K-quant down experts (SUPERROC_FN_KQ_EXPERTS): the same tile
+       // map and rows as the F16 route below.
+       static bool said = false;
+@@ -5034,6 +5526,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+       AssignError(error_msg, "routed F16 down GEMM failed");
+       return false;
+     }
++  } else if (RefExperts(l, n_tokens)) {
++    if (!RefProjections(l, x, n_tokens, error_msg)) {
++      return false;
++    }
+   } else {
+     if (!GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, s_.ids, s_.gate_e,
+                       n_tokens, used, error_msg)) {
+@@ -5421,6 +5917,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
      AssignError(error_msg, "session context is full");
      return false;
    }
@@ -1346,7 +1577,7 @@ index 6e2267f..efe3595 100644
    for (auto t : tokens) {
      if (t < 0 || static_cast<std::uint32_t>(t) >= c.vocab_size) {
        AssignError(error_msg, "token out of range");
-@@ -5637,7 +5960,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
+@@ -5637,7 +6136,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                 "token upload", error_msg)) {
        return false;
      }
@@ -1355,7 +1586,7 @@ index 6e2267f..efe3595 100644
                  s_.tokens, s_.res, n, c.hidden_size, c.hc_count, stream_);
      session.vision_input_.Inject(s_.res, start_pos, n, c.hidden_size,
                                   c.hc_count, stream_);
-@@ -5967,7 +6290,11 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
+@@ -5967,7 +6466,11 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
    h.full_attention_interval = c.full_attention_interval;
    h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();
    h.state_elems = c.ssm_num_v_heads * c.ssm_head_dim * c.ssm_head_dim;
@@ -1368,7 +1599,7 @@ index 6e2267f..efe3595 100644
    h.indexer_head_dim = c.indexer_head_dim;
    h.compress_ratio = c.compress_ratio;
    h.hc_dim = c.HcDim();
-@@ -6372,6 +6699,10 @@ bool Executor::RestoreSnapshot(Session& session,
+@@ -6372,6 +6875,10 @@ bool Executor::RestoreSnapshot(Session& session,
    }
    if (layout.images.empty())
      session.ConfigureVision(nullptr, nullptr, stream_);
@@ -1379,7 +1610,7 @@ index 6e2267f..efe3595 100644
    // The session's queued work targets buffers the copies overwrite.
    if (!Check(hipStreamSynchronize(stream_), "restore drain", error_msg)) {
      return false;
-@@ -6759,6 +7090,8 @@ bool Executor::MtpForward(Session& session,
+@@ -6759,6 +7266,8 @@ bool Executor::MtpForward(Session& session,
      AssignError(error_msg, "MTP context is full");
      return false;
    }
@@ -1388,7 +1619,7 @@ index 6e2267f..efe3595 100644
    if (session.continuation_hooks_)
      session.continuation_hooks_->BeforeWrite(
          true, pos, pos + n, session.mtp_.blocks,
-@@ -6852,7 +7185,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
+@@ -6852,7 +7361,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
    }
    EmbedTokens(model_->mtp_token_embd().empty() ? model_->token_embd().data
                                                 : model_->mtp_token_embd().data,
@@ -1397,7 +1628,7 @@ index 6e2267f..efe3595 100644
                              ? model_->token_embd().type
                              : model_->mtp_token_embd().type),
                s_.tokens, s_.mtp_embd, n, c.hidden_size, 1, stream_);
-@@ -7099,6 +7432,31 @@ std::size_t DevBytes(const DeviceTensor& t) {
+@@ -7099,6 +7608,31 @@ std::size_t DevBytes(const DeviceTensor& t) {
      case GgmlType::kQ6_K:
        row = static_cast<std::size_t>(t.cols / 256) * 210;
        break;
@@ -1430,7 +1661,7 @@ index 6e2267f..efe3595 100644
        row = static_cast<std::size_t>(t.cols / 32) * 18;
        break;
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/executor.hpp b/src/models/qwen38_flash_next/kernels/rocm/executor.hpp
-index cc85f1b..3cdb85f 100644
+index cc85f1b..73e5492 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/executor.hpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/executor.hpp
 @@ -33,6 +33,7 @@ namespace superroc::models::qwen38_flash_next::rocm {
@@ -1514,7 +1745,37 @@ index cc85f1b..3cdb85f 100644
    enum class ForwardMode { kDecode, kVerify, kPrefill };
    [[nodiscard]] std::unique_ptr<PrefillCheckpoint> MakePrefillCheckpoint(
        Session& session, std::span<const std::int32_t> tokens,
-@@ -678,6 +724,7 @@ private:
+@@ -628,6 +674,29 @@ private:
+   /// Whether MoeExperts takes the routed F16 WMMA route, whose epilogue the
+   /// following combine absorbs (see Moe).
+   bool WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const;
++  /// The stock part of WmmaExperts (Q4_K / Q5_K / FP4 expert files).
++  bool StockWmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const;
++  /// Facthhorium (FACTHHORIUM_IQ_F16=1): a wide batch of a layer whose
++  /// expert projections are i-quants, Q5_K or K-quants (GSQ-RCO) takes the
++  /// routed F16 WMMA route: each projection on the K-quant F16 kernel,
++  /// SwiGLU on F16 rows, then the WMMA epilogue.
++  bool IqF16Experts(const DeviceLayer& l, std::uint32_t n_tokens) const;
++  /// The gate, up and down projections of that route, after RouteHints and
++  /// RoutedCompact: F16 rows in x_half, SwiGLU into up_half, down into
++  /// s_.down_e as F16 rows.
++  bool IqF16Projections(const DeviceLayer& l, const __half* x_half,
++                        __half* up_half, std::uint32_t slots,
++                        std::string* error_msg) const;
++  /// Whether every expert projection of the layer is a type the K-quant
++  /// routed kernels decode (i-quants, Q4_K, Q5_K, Q6_K) at Qwen4's shapes.
++  bool IqRoutedTypes(const DeviceLayer& l) const;
++  /// Facthhorium reference (FACTHHORIUM_EXPERT_REF=1): wide batches of such a
++  /// layer run their expert projections in F32 throughout (exact weights,
++  /// F32 rows) in place of the Q8_1 tiles; everything else as the stock
++  /// path. Slow; for quality checks only.
++  bool RefExperts(const DeviceLayer& l, std::uint32_t n_tokens) const;
++  bool RefProjections(const DeviceLayer& l, const float* x,
++                      std::uint32_t n_tokens, std::string* error_msg) const;
+   /// Runs routed experts after the router and shared expert are ready.
+   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
+                   std::uint32_t n_tokens, std::string* error_msg) const;
+@@ -678,6 +747,7 @@ private:
    mutable std::shared_ptr<SnapshotAllocator> snapshot_allocator_;
    mutable std::array<std::shared_ptr<void>, 2> checkpoint_storage_;
    hipStream_t stream_{nullptr};
@@ -2066,6 +2327,584 @@ index 4c410c0..0f1e23b 100644
  /// Stores f32 rows into the f16 cache at positions start_pos + t:
  /// cache[(start_pos + t)][row_dim].
  void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/kq_routed.hip b/src/models/qwen38_flash_next/kernels/rocm/kq_routed.hip
+index 79e8c31..8452d31 100644
+--- a/src/models/qwen38_flash_next/kernels/rocm/kq_routed.hip
++++ b/src/models/qwen38_flash_next/kernels/rocm/kq_routed.hip
+@@ -1,5 +1,8 @@
+ #include "src/models/qwen38_flash_next/kernels/rocm/kq_routed.hpp"
+ 
++// Facthhorium: the i-quant grids and IQ4_NL values, as ggml spells them.
++#include "src/models/qwen38_flash_next/kernels/rocm/mmq/ggml-common.h"
++
+ #include <hip/hip_runtime.h>
+ 
+ #include <cstring>
+@@ -11,6 +14,15 @@ using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+ 
+ constexpr int kQ4K = 12;
+ constexpr int kQ6K = 14;
++// Facthhorium: GSQ-RCO's expert types on the per-stage loop (ggml type ids).
++constexpr int kQ5K = 13;
++constexpr int kIQ2XXS = 16;
++constexpr int kIQ2XS = 17;
++constexpr int kIQ3XXS = 18;
++constexpr int kIQ3S = 21;
++constexpr int kIQ2S = 22;
++constexpr int kIQ4XS = 23;
++constexpr bool IsIq(int q) { return q != kQ4K && q != kQ6K; }
+ constexpr int kBM = 128;     // weight rows per block (eight waves of 16)
+ constexpr int kStep = 32;    // K values per stage
+ constexpr int kPad = 8;      // halves of padding per LDS row (16 bytes)
+@@ -115,11 +127,209 @@ struct Raw {
+   uint4 a;           // Q4_K: block header; Q6_K: 16 ql bytes
+   uint4 b;           // Q4_K: 16 code bytes; Q6_K: 16 qh bytes
+   std::uint32_t c;   // Q6_K: scale byte | d bits << 16
++  uint4 h;           // Q5_K: 16 qh bytes (FetchIq)
+ };
+ 
++// ---- Facthhorium: i-quants and Q5_K on the per-stage loop ----
++// A thread's sixteen values are half `part` of the 32-value sub-block j of
++// one superblock. FetchIq loads the bytes they need one stage ahead,
++// DecodeIq spells each value as ggml's dequantize_row_* does (float
++// products in the same order, no fused multiply-add), so the F16 weight is
++// the reference value rounded once.
++
++__device__ inline std::uint32_t Ld32(const std::uint8_t* p) {
++  std::uint32_t v;
++  __builtin_memcpy(&v, p, 4);
++  return v;
++}
++
++/// ksigns_iq2xs[i]: the seven sign bits i, bit 7 their parity.
++__device__ inline std::uint32_t KSigns(std::uint32_t i) {
++  return i | ((static_cast<std::uint32_t>(__popc(i)) & 1U) << 7);
++}
++
++template<int kQ>
++__device__ inline Raw FetchIq(const std::uint8_t* blk, int j, int part) {
++  Raw r{};
++  const std::uint32_t d = Load16(blk);
++  r.b.x = static_cast<std::uint32_t>(part);
++  if constexpr (kQ == kIQ2XXS) {
++    // qs[4j..4j+3] (uint16): four grid indices, then signs and scale.
++    r.a.x = Ld32(blk + 2 + 8 * j);
++    r.a.y = Ld32(blk + 6 + 8 * j);
++    r.c = d;
++  } else if constexpr (kQ == kIQ2XS) {
++    // qs[4j + 2 part], qs[4j + 2 part + 1]; scales[j].
++    r.a.x = Ld32(blk + 2 + 8 * j + 4 * part);
++    r.c = d | (static_cast<std::uint32_t>(blk[66 + j]) << 16);
++  } else if constexpr (kQ == kIQ2S) {
++    // Grid low bytes qs[4j..], signs qs[32 + 4j..], qh[j], scales[j].
++    r.a.x = Ld32(blk + 2 + 4 * j);
++    r.a.y = Ld32(blk + 34 + 4 * j);
++    r.c = d | (static_cast<std::uint32_t>(blk[66 + j]) << 16) |
++          (static_cast<std::uint32_t>(blk[74 + j]) << 24);
++  } else if constexpr (kQ == kIQ3XXS) {
++    // Grid bytes qs[8j + 4 part..]; scales_and_signs[j].
++    r.a.x = Ld32(blk + 2 + 8 * j + 4 * part);
++    r.a.y = Ld32(blk + 66 + 4 * j);
++    r.c = d;
++  } else if constexpr (kQ == kIQ3S) {
++    // Grid low bytes qs[8j + 4 part..], signs[4j..], qh[j], scales[j / 2].
++    r.a.x = Ld32(blk + 2 + 8 * j + 4 * part);
++    r.a.y = Ld32(blk + 74 + 4 * j);
++    r.c = d | (static_cast<std::uint32_t>(blk[66 + j]) << 16) |
++          (static_cast<std::uint32_t>(blk[106 + j / 2]) << 24);
++  } else if constexpr (kQ == kIQ4XS) {
++    __builtin_memcpy(&r.a, blk + 8 + 16 * j, 16);
++    const std::uint32_t ls =
++        ((static_cast<std::uint32_t>(blk[4 + j / 2]) >> (4 * (j % 2))) & 0xFU) |
++        (((static_cast<std::uint32_t>(Load16(blk + 2)) >> (2 * j)) & 3U) << 4);
++    r.c = d | (ls << 16);
++  } else {
++    static_assert(kQ == kQ5K, "FetchIq: an i-quant or Q5_K");
++    // Header (d, dmin, scales), ql[32 (j / 2) + 16 part..], qh[16 part..].
++    __builtin_memcpy(&r.a, blk, 16);
++    __builtin_memcpy(&r.b, blk + 48 + 32 * (j / 2) + 16 * part, 16);
++    __builtin_memcpy(&r.h, blk + 16 + 16 * part, 16);
++  }
++  return r;
++}
++
++template<int kQ>
++__device__ inline void DecodeIq(const Raw& r, int j, float* v) {
++  const int part = static_cast<int>(r.b.x);
++  const float d = HalfBitsToFloat(static_cast<std::uint16_t>(r.c));
++  if constexpr (kQ == kIQ2XXS) {
++    const std::uint32_t aux1 = r.a.y;
++    const float db =
++        MulRn(MulRn(d, 0.5F + static_cast<float>(aux1 >> 28)), 0.25F);
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++      const int l = 2 * part + h;
++      const std::uint64_t g = iq2xxs_grid[(r.a.x >> (8 * l)) & 0xFFU];
++      const std::uint32_t sg = KSigns((aux1 >> (7 * l)) & 127U);
++#pragma unroll
++      for (int i = 0; i < 8; ++i) {
++        const float val =
++            MulRn(db, static_cast<float>((g >> (8 * i)) & 0xFFU));
++        v[8 * h + i] = ((sg >> i) & 1U) != 0 ? -val : val;
++      }
++    }
++  } else if constexpr (kQ == kIQ2XS || kQ == kIQ2S) {
++    const std::uint32_t sc = kQ == kIQ2XS ? (r.c >> 16) & 0xFFU : r.c >> 24;
++    const float db = MulRn(
++        MulRn(d, 0.5F + static_cast<float>(part != 0 ? sc >> 4 : sc & 0xFU)),
++        0.25F);
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++      std::uint64_t g = 0;
++      std::uint32_t sg = 0;
++      if constexpr (kQ == kIQ2XS) {
++        const std::uint32_t q = (r.a.x >> (16 * h)) & 0xFFFFU;
++        g = iq2xs_grid[q & 511U];
++        sg = KSigns(q >> 9);
++      } else {
++        const int l = 2 * part + h;
++        const std::uint32_t qh = (r.c >> 16) & 0xFFU;
++        g = iq2s_grid[((r.a.x >> (8 * l)) & 0xFFU) |
++                      ((qh << (8 - 2 * l)) & 0x300U)];
++        sg = (r.a.y >> (8 * l)) & 0xFFU;
++      }
++#pragma unroll
++      for (int i = 0; i < 8; ++i) {
++        const float val =
++            MulRn(db, static_cast<float>((g >> (8 * i)) & 0xFFU));
++        v[8 * h + i] = ((sg >> i) & 1U) != 0 ? -val : val;
++      }
++    }
++  } else if constexpr (kQ == kIQ3XXS || kQ == kIQ3S) {
++    float db = 0.0F;
++    if constexpr (kQ == kIQ3XXS) {
++      db = MulRn(MulRn(d, 0.5F + static_cast<float>(r.a.y >> 28)), 0.5F);
++    } else {
++      const std::uint32_t sc = r.c >> 24;
++      db = MulRn(d, static_cast<float>(
++                        1 + 2 * static_cast<int>((j & 1) != 0 ? sc >> 4
++                                                              : sc & 0xFU)));
++    }
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++      const int l = 2 * part + h;
++      std::uint32_t i1 = (r.a.x >> (16 * h)) & 0xFFU;
++      std::uint32_t i2 = (r.a.x >> (16 * h + 8)) & 0xFFU;
++      std::uint32_t sg = 0;
++      std::uint32_t g1 = 0;
++      std::uint32_t g2 = 0;
++      if constexpr (kQ == kIQ3XXS) {
++        sg = KSigns((r.a.y >> (7 * l)) & 127U);
++        g1 = iq3xxs_grid[i1];
++        g2 = iq3xxs_grid[i2];
++      } else {
++        const std::uint32_t qh = (r.c >> 16) & 0xFFU;
++        i1 |= (qh << (8 - 2 * l)) & 256U;
++        i2 |= (qh << (7 - 2 * l)) & 256U;
++        sg = (r.a.y >> (8 * l)) & 0xFFU;
++        g1 = iq3s_grid[i1];
++        g2 = iq3s_grid[i2];
++      }
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        const float v1 = MulRn(db, static_cast<float>((g1 >> (8 * i)) & 0xFFU));
++        const float v2 = MulRn(db, static_cast<float>((g2 >> (8 * i)) & 0xFFU));
++        v[8 * h + i] = ((sg >> i) & 1U) != 0 ? -v1 : v1;
++        v[8 * h + 4 + i] = ((sg >> (i + 4)) & 1U) != 0 ? -v2 : v2;
++      }
++    }
++  } else if constexpr (kQ == kIQ4XS) {
++    const float dl =
++        MulRn(d, static_cast<float>(static_cast<int>(r.c >> 16) - 32));
++    const std::uint32_t qw[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
++    const int shift = part * 4;
++#pragma unroll
++    for (int i = 0; i < 16; ++i) {
++      const std::uint32_t nib = (qw[i / 4] >> (8 * (i % 4) + shift)) & 0xFU;
++      v[i] = MulRn(dl, static_cast<float>(kvalues_iq4nl[nib]));
++    }
++  } else {
++    static_assert(kQ == kQ5K, "DecodeIq: an i-quant or Q5_K");
++    // Q4_K's header decode (DecodeRaw), plus the fifth bit from qh.
++    const float dd = HalfBitsToFloat(static_cast<std::uint16_t>(r.a.x));
++    const float dmin =
++        HalfBitsToFloat(static_cast<std::uint16_t>(r.a.x >> 16));
++    const int lo = j & 3;
++    const int b4 = static_cast<int>((r.a.y >> (8 * lo)) & 0xFF);
++    const int b8 = static_cast<int>((r.a.z >> (8 * lo)) & 0xFF);
++    const int b12 = static_cast<int>((r.a.w >> (8 * lo)) & 0xFF);
++    int s = 0;
++    int mn = 0;
++    if (j < 4) {
++      s = b4 & 63;
++      mn = b8 & 63;
++    } else {
++      s = (b12 & 0xF) | ((b4 >> 6) << 4);
++      mn = (b12 >> 4) | ((b8 >> 6) << 4);
++    }
++    const float d1 = MulRn(dd, static_cast<float>(s));
++    const float m1 = MulRn(dmin, static_cast<float>(mn));
++    const int shift = (j % 2) * 4;
++    const std::uint32_t qw[4] = {r.b.x, r.b.y, r.b.z, r.b.w};
++    const std::uint32_t hw[4] = {r.h.x, r.h.y, r.h.z, r.h.w};
++#pragma unroll
++    for (int i = 0; i < 16; ++i) {
++      const int q =
++          static_cast<int>((qw[i / 4] >> (8 * (i % 4) + shift)) & 0xF) |
++          static_cast<int>(((hw[i / 4] >> (8 * (i % 4) + j)) & 1U) << 4);
++      v[i] = SubRn(MulRn(d1, static_cast<float>(q)), m1);
++    }
++  }
++}
++
+ template<int kQ>
+ __device__ inline Raw FetchRaw(const std::uint8_t* blk, int j, int part) {
+-  Raw r;
++  if constexpr (IsIq(kQ)) {
++    return FetchIq<kQ>(blk, j, part);
++  }
++  Raw r{};
+   if constexpr (kQ == kQ4K) {
+     r.a = *reinterpret_cast<const uint4*>(blk);
+     r.b = *reinterpret_cast<const uint4*>(blk + 16 + (j / 2) * 32 + part * 16);
+@@ -139,7 +349,9 @@ __device__ inline Raw FetchRaw(const std::uint8_t* blk, int j, int part) {
+ /// DecodeSixteen on bytes fetched by FetchRaw: the same arithmetic.
+ template<int kQ>
+ __device__ inline void DecodeRaw(const Raw& r, int j, float* v) {
+-  if constexpr (kQ == kQ4K) {
++  if constexpr (IsIq(kQ)) {
++    DecodeIq<kQ>(r, j, v);
++  } else if constexpr (kQ == kQ4K) {
+     // Header bytes are taken out of the four words with shifts and selects:
+     // a byte array indexed by the run-time sub-block j would live in scratch.
+     const float d = HalfBitsToFloat(static_cast<std::uint16_t>(r.a.x));
+@@ -388,7 +600,15 @@ __device__ inline Raw RawFromC(const RawC& c, int j, int part) {
+ 
+ template<int kQ>
+ constexpr std::size_t BlockBytes() {
+-  return kQ == kQ4K ? 144 : 210;
++  return kQ == kQ4K      ? 144
++         : kQ == kQ6K    ? 210
++         : kQ == kQ5K    ? 176
++         : kQ == kIQ2XXS ? 66
++         : kQ == kIQ2XS  ? 74
++         : kQ == kIQ2S   ? 82
++         : kQ == kIQ3XXS ? 98
++         : kQ == kIQ3S   ? 110
++                         : 136;  // IQ4_XS
+ }
+ 
+ /// How the eight waves of a block split its kBM x BN output: WR row groups
+@@ -1020,7 +1240,25 @@ void LaunchTile(dim3 grid, const std::uint8_t* wb, const __half* x,
+                 const std::int32_t* tiles, const std::int32_t* pad_bounds,
+                 const std::int32_t* rows_in, const std::int32_t* rows_out,
+                 __half* out, std::size_t m, std::size_t k, hipStream_t stream) {
+-  if (g_reference_layout) {
++  if constexpr (IsIq(kQ)) {
++    // Facthhorium: the i-quants and Q5_K have no superblock loop; the
++    // reference layout and the no-skip variant stay for the tests.
++    if (g_reference_layout) {
++      hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, BN, false, 8, false, false>),
++                         grid, dim3(kThreads), 0, stream, wb, x, tiles,
++                         pad_bounds, rows_in, rows_out, out, m, k);
++    } else if (!g_skip_dead) {
++      hipLaunchKernelGGL(
++          (KqRoutedF16Kernel<kQ, BN, false, LayoutRows(BN), true, false>),
++          grid, dim3(kThreads), 0, stream, wb, x, tiles, pad_bounds, rows_in,
++          rows_out, out, m, k);
++    } else {
++      hipLaunchKernelGGL(
++          (KqRoutedF16Kernel<kQ, BN, false, LayoutRows(BN), true, true>),
++          grid, dim3(kThreads), 0, stream, wb, x, tiles, pad_bounds, rows_in,
++          rows_out, out, m, k);
++    }
++  } else if (g_reference_layout) {
+     hipLaunchKernelGGL((KqRoutedF16Kernel<kQ, BN, false, 8, false, false>),
+                        grid, dim3(kThreads), 0, stream, wb, x, tiles,
+                        pad_bounds, rows_in, rows_out, out, m, k);
+@@ -1234,7 +1472,11 @@ void LaunchDense(const std::uint8_t* wb, const __half* x, float* out,
+ 
+ extern "C" int superroc_kq_routed_supported(int qtype, std::uint32_t tile_rows,
+                                             std::size_t m, std::size_t k) {
+-  const bool type_ok = qtype == kQ4K || qtype == kQ6K;
++  // Facthhorium: Q5_K and GSQ-RCO's i-quants take the per-stage loop.
++  const bool type_ok = qtype == kQ4K || qtype == kQ6K || qtype == kQ5K ||
++                       qtype == kIQ2XXS || qtype == kIQ2XS ||
++                       qtype == kIQ2S || qtype == kIQ3XXS ||
++                       qtype == kIQ3S || qtype == kIQ4XS;
+   const bool tile_ok = tile_rows == 16 || tile_rows == 48 || tile_rows == 64 ||
+                        tile_rows == 128;
+   return type_ok && tile_ok && m != 0 && m % kBM == 0 && k != 0 &&
+@@ -1259,12 +1501,23 @@ extern "C" int superroc_kq_routed_f16(int qtype, const void* w,
+   if (n_tiles == 0) {
+     return 0;
+   }
+-  const bool ok =
+-      qtype == kQ4K
+-          ? Launch<kQ4K>(w, x, tiles, n_tiles, tile_rows, pad_bounds, rows_in,
+-                         rows_out, out, m, k, stream)
+-          : Launch<kQ6K>(w, x, tiles, n_tiles, tile_rows, pad_bounds, rows_in,
+-                         rows_out, out, m, k, stream);
++#define KQ_LAUNCH(Q)                                                       \
++  Launch<Q>(w, x, tiles, n_tiles, tile_rows, pad_bounds, rows_in, rows_out, \
++            out, m, k, stream)
++  bool ok = false;
++  switch (qtype) {
++    case kQ4K: ok = KQ_LAUNCH(kQ4K); break;
++    case kQ6K: ok = KQ_LAUNCH(kQ6K); break;
++    case kQ5K: ok = KQ_LAUNCH(kQ5K); break;
++    case kIQ2XXS: ok = KQ_LAUNCH(kIQ2XXS); break;
++    case kIQ2XS: ok = KQ_LAUNCH(kIQ2XS); break;
++    case kIQ2S: ok = KQ_LAUNCH(kIQ2S); break;
++    case kIQ3XXS: ok = KQ_LAUNCH(kIQ3XXS); break;
++    case kIQ3S: ok = KQ_LAUNCH(kIQ3S); break;
++    case kIQ4XS: ok = KQ_LAUNCH(kIQ4XS); break;
++    default: break;
++  }
++#undef KQ_LAUNCH
+   return ok ? 0 : 1;
+ }
+ 
+@@ -1314,7 +1567,8 @@ extern "C" int superroc_kq_dense_f16(int qtype, const void* w,
+                                      const __half* x, float* out,
+                                      std::size_t n, std::size_t m,
+                                      std::size_t k, hipStream_t stream) {
+-  if (superroc_kq_routed_supported(qtype, 64, m, k) == 0 || n == 0) {
++  if ((qtype != kQ4K && qtype != kQ6K) ||
++      superroc_kq_routed_supported(qtype, 64, m, k) == 0 || n == 0) {
+     return 1;
+   }
+   const auto* wb = static_cast<const std::uint8_t*>(w);
+@@ -1346,6 +1600,203 @@ extern "C" void superroc_kq_decode_row_host(int qtype, const void* row,
+   }
+ }
+ 
++namespace {
++
++/// Facthhorium reference (FACTHHORIUM_EXPERT_REF): the routed projection in
++/// F32 throughout. Weights decoded exactly as DecodeRaw spells them (no F16
++/// rounding), F32 activation rows, F32 multiply-add in K order, F32 rows
++/// out. 64 weight rows x BN tokens per block, 32 K values per stage; each
++/// thread owns 4 rows x BN/16 tokens. Slow; a numerical reference only.
++template<int kQ, int BN>
++__launch_bounds__(256) __global__
++    void KqRoutedF32RefKernel(const std::uint8_t* __restrict__ w,
++                              const float* __restrict__ x,
++                              const std::int32_t* __restrict__ tiles,
++                              const std::int32_t* __restrict__ pad_bounds,
++                              const std::int32_t* __restrict__ rows_in,
++                              const std::int32_t* __restrict__ rows_out,
++                              float* __restrict__ out, std::size_t m,
++                              std::size_t k) {
++  constexpr int kRows = 64;
++  constexpr int kTokT = BN / 16;  // tokens per thread
++  __shared__ float s_w[kRows][33];
++  __shared__ float s_x[BN][33];
++  const std::int32_t tile = tiles[blockIdx.y];
++  const int expert = tile & 0xFFFF;
++  const int t_local = (tile >> 16) * BN;
++  const int bucket_begin = pad_bounds[expert];
++  const int bucket_rows = pad_bounds[expert + 1] - bucket_begin;
++  const int row0 = static_cast<int>(blockIdx.x) * kRows;
++  const std::size_t row_bytes = (k / 256) * BlockBytes<kQ>();
++  const std::uint8_t* w_expert =
++      w + static_cast<std::size_t>(expert) * m * row_bytes;
++  const int tid = static_cast<int>(threadIdx.x);
++  const int rg = tid % 16;  // rows rg*4 .. +3
++  const int tg = tid / 16;  // tokens tg*kTokT .. +kTokT-1
++  float acc[4][kTokT];
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++#pragma unroll
++    for (int j = 0; j < kTokT; ++j) acc[i][j] = 0.0F;
++  }
++  const int num_steps = static_cast<int>(k / 32);
++  for (int kb = 0; kb < num_steps; ++kb) {
++    if (tid < 2 * kRows) {
++      const int r = tid >> 1;
++      const int part = tid & 1;
++      float v[16];
++      if (row0 + r < static_cast<int>(m)) {
++        const std::uint8_t* blk =
++            w_expert + static_cast<std::size_t>(row0 + r) * row_bytes +
++            static_cast<std::size_t>(kb / 8) * BlockBytes<kQ>();
++        const Raw raw = FetchRaw<kQ>(blk, kb % 8, part);
++        DecodeRaw<kQ>(raw, kb % 8, v);
++      } else {
++#pragma unroll
++        for (int i = 0; i < 16; ++i) v[i] = 0.0F;
++      }
++#pragma unroll
++      for (int i = 0; i < 16; ++i) s_w[r][part * 16 + i] = v[i];
++    }
++    for (int c = tid; c < BN * 32; c += 256) {
++      const int t = c / 32;
++      const int q = c % 32;
++      const int c_row = t_local + t;
++      float val = 0.0F;
++      if (c_row < bucket_rows) {
++        const std::int32_t src = rows_in[bucket_begin + c_row];
++        if (src >= 0) {
++          val = x[static_cast<std::size_t>(src) * k +
++                  static_cast<std::size_t>(kb) * 32 + q];
++        }
++      }
++      s_x[t][q] = val;
++    }
++    __syncthreads();
++#pragma unroll 4
++    for (int q = 0; q < 32; ++q) {
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        const float wv = s_w[rg * 4 + i][q];
++#pragma unroll
++        for (int j = 0; j < kTokT; ++j) {
++          acc[i][j] = __fmaf_rn(wv, s_x[tg * kTokT + j][q], acc[i][j]);
++        }
++      }
++    }
++    __syncthreads();
++  }
++#pragma unroll
++  for (int j = 0; j < kTokT; ++j) {
++    const int c_row = t_local + tg * kTokT + j;
++    if (c_row >= bucket_rows) continue;
++    const std::int32_t dst = rows_out[bucket_begin + c_row];
++    if (dst < 0) continue;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      const int r = row0 + rg * 4 + i;
++      if (r < static_cast<int>(m)) {
++        out[static_cast<std::size_t>(dst) * m + r] = acc[i][j];
++      }
++    }
++  }
++}
++
++template<int kQ>
++bool LaunchRefF32(const std::uint8_t* wb, const float* x,
++                  const std::int32_t* tiles, std::uint32_t n_tiles,
++                  std::uint32_t tile_rows, const std::int32_t* pad_bounds,
++                  const std::int32_t* rows_in, const std::int32_t* rows_out,
++                  float* out, std::size_t m, std::size_t k,
++                  hipStream_t stream) {
++  const dim3 grid(static_cast<unsigned int>((m + 63) / 64), n_tiles);
++#define KQ_REF(B)                                                            \
++  hipLaunchKernelGGL((KqRoutedF32RefKernel<kQ, B>), grid, dim3(256), 0,      \
++                     stream, wb, x, tiles, pad_bounds, rows_in, rows_out,    \
++                     out, m, k)
++  switch (tile_rows) {
++    case 16: KQ_REF(16); break;
++    case 48: KQ_REF(48); break;
++    case 64: KQ_REF(64); break;
++    case 128: KQ_REF(128); break;
++    default: return false;
++  }
++#undef KQ_REF
++  return hipGetLastError() == hipSuccess;
++}
++
++/// up = SiLU(gate) * up on F16 rows, eight values per thread; SiLU as
++/// SiluF in kernels.hip.cpp (x times the sigmoid), in F32.
++__global__ void SwigluF16Kernel(const __half* __restrict__ gate,
++                                __half* __restrict__ up, std::size_t n8) {
++  const std::size_t i =
++      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
++  if (i >= n8) {
++    return;
++  }
++  uint4 g4 = reinterpret_cast<const uint4*>(gate)[i];
++  uint4 u4 = reinterpret_cast<uint4*>(up)[i];
++  const auto* g = reinterpret_cast<const __half*>(&g4);
++  auto* u = reinterpret_cast<__half*>(&u4);
++#pragma unroll
++  for (int e = 0; e < 8; ++e) {
++    const float gv = __half2float(g[e]);
++    const float silu = gv * (1.0F / (1.0F + __expf(-gv)));
++    u[e] = __float2half(silu * __half2float(u[e]));
++  }
++  reinterpret_cast<uint4*>(up)[i] = u4;
++}
++
++}  // namespace
++
++extern "C" int superroc_kq_routed_ref_f32(
++    int qtype, const void* w, const float* x, const std::int32_t* tiles,
++    std::uint32_t n_tiles, std::uint32_t tile_rows,
++    const std::int32_t* pad_bounds, const std::int32_t* rows_in,
++    const std::int32_t* rows_out, float* out, std::size_t m, std::size_t k,
++    hipStream_t stream) {
++  if (superroc_kq_routed_supported(qtype, tile_rows, m, k) == 0) {
++    return 1;
++  }
++  if (n_tiles == 0) {
++    return 0;
++  }
++  const auto* wb = static_cast<const std::uint8_t*>(w);
++#define KQ_REF_LAUNCH(Q)                                                    \
++  LaunchRefF32<Q>(wb, x, tiles, n_tiles, tile_rows, pad_bounds, rows_in,     \
++                  rows_out, out, m, k, stream)
++  bool ok = false;
++  switch (qtype) {
++    case kQ4K: ok = KQ_REF_LAUNCH(kQ4K); break;
++    case kQ6K: ok = KQ_REF_LAUNCH(kQ6K); break;
++    case kQ5K: ok = KQ_REF_LAUNCH(kQ5K); break;
++    case kIQ2XXS: ok = KQ_REF_LAUNCH(kIQ2XXS); break;
++    case kIQ2XS: ok = KQ_REF_LAUNCH(kIQ2XS); break;
++    case kIQ2S: ok = KQ_REF_LAUNCH(kIQ2S); break;
++    case kIQ3XXS: ok = KQ_REF_LAUNCH(kIQ3XXS); break;
++    case kIQ3S: ok = KQ_REF_LAUNCH(kIQ3S); break;
++    case kIQ4XS: ok = KQ_REF_LAUNCH(kIQ4XS); break;
++    default: break;
++  }
++#undef KQ_REF_LAUNCH
++  return ok ? 0 : 1;
++}
++
++extern "C" int superroc_swiglu_f16(const __half* gate, __half* up,
++                                   std::size_t n, hipStream_t stream) {
++  if (n % 8 != 0) {
++    return 1;
++  }
++  const std::size_t n8 = n / 8;
++  if (n8 == 0) {
++    return 0;
++  }
++  hipLaunchKernelGGL(SwigluF16Kernel,
++                     dim3(static_cast<unsigned int>((n8 + 255) / 256)),
++                     dim3(256), 0, stream, gate, up, n8);
++  return hipGetLastError() == hipSuccess ? 0 : 1;
++}
++
+ extern "C" void superroc_kq_reference_layout(int on) {
+   g_reference_layout = on != 0;
+ }
+diff --git a/src/models/qwen38_flash_next/kernels/rocm/kq_routed.hpp b/src/models/qwen38_flash_next/kernels/rocm/kq_routed.hpp
+index 713cca9..417fd73 100644
+--- a/src/models/qwen38_flash_next/kernels/rocm/kq_routed.hpp
++++ b/src/models/qwen38_flash_next/kernels/rocm/kq_routed.hpp
+@@ -53,6 +53,21 @@ int superroc_kq_dense_f16(int qtype, const void* w, const __half* x, float* out,
+ int superroc_kq_routed_supported(int qtype, std::uint32_t tile_rows,
+                                  std::size_t m, std::size_t k);
+ 
++/// Facthhorium reference: the routed projection in F32 throughout (exact
++/// weights, F32 rows in and out); slow, for quality checks only.
++int superroc_kq_routed_ref_f32(int qtype, const void* w, const float* x,
++                               const std::int32_t* tiles, std::uint32_t n_tiles,
++                               std::uint32_t tile_rows,
++                               const std::int32_t* pad_bounds,
++                               const std::int32_t* rows_in,
++                               const std::int32_t* rows_out, float* out,
++                               std::size_t m, std::size_t k,
++                               hipStream_t stream);
++
++/// Facthhorium: up[i] = SiLU(gate[i]) * up[i] on F16 values, n % 8 == 0.
++int superroc_swiglu_f16(const __half* gate, __half* up, std::size_t n,
++                        hipStream_t stream);
++
+ /// Host reference of one weight row (for tests): the F16 values the kernel
+ /// multiplies, as floats.
+ void superroc_kq_decode_row_host(int qtype, const void* row, std::size_t k,
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp
 index 4b9faab..d11d1c7 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp
@@ -2815,3 +3654,420 @@ index 8941df7..6dcf616 100644
              std::span<const std::int32_t>(tokens.data() + off + n, next))) {
        std::fprintf(stderr, "prefill failed: %s\n", error.c_str());
        return 1;
+diff --git a/tests/models/qwen38_flash_next/kq_routed_ops_test.cpp b/tests/models/qwen38_flash_next/kq_routed_ops_test.cpp
+index c73cc17..be537b5 100644
+--- a/tests/models/qwen38_flash_next/kq_routed_ops_test.cpp
++++ b/tests/models/qwen38_flash_next/kq_routed_ops_test.cpp
+@@ -23,8 +23,224 @@
+ 
+ #include "src/models/qwen38_flash_next/kernels/rocm/kq_routed.hpp"
+ 
++// Facthhorium: ggml's i-quant grids, for the reference decode of the
++// i-quant and Q5_K cases (this file is host code: __device__ is empty).
++#include "src/models/qwen38_flash_next/kernels/rocm/mmq/ggml-common.h"
++
+ namespace {
+ 
++/// Bytes per 256-value superblock of the types the route takes.
++std::size_t BlockBytesHost(int qtype) {
++  switch (qtype) {
++    case 12: return 144;  // Q4_K
++    case 13: return 176;  // Q5_K
++    case 14: return 210;  // Q6_K
++    case 16: return 66;   // IQ2_XXS
++    case 17: return 74;   // IQ2_XS
++    case 18: return 98;   // IQ3_XXS
++    case 21: return 110;  // IQ3_S
++    case 22: return 82;   // IQ2_S
++    case 23: return 136;  // IQ4_XS
++    default: return 0;
++  }
++}
++
++float HalfAt(const std::uint8_t* p) {
++  std::uint16_t b;
++  std::memcpy(&b, p, 2);
++  __half h;
++  std::memcpy(&h, &b, 2);
++  return __half2float(h);
++}
++
++/// One superblock as ggml's dequantize_row_* spells it (ggml-quants.c),
++/// i-quants and Q5_K.
++#pragma clang fp contract(off)
++void DecodeSuperblockRef(int qtype, const std::uint8_t* x, float* y) {
++  const float d = HalfAt(x);
++  switch (qtype) {
++    case 16: {  // IQ2_XXS
++      for (int ib32 = 0; ib32 < 8; ++ib32) {
++        std::uint32_t aux32[2];
++        std::memcpy(aux32, x + 2 + 8 * ib32, 8);
++        const auto* aux8 = reinterpret_cast<const std::uint8_t*>(aux32);
++        const float db = d * (0.5f + (aux32[1] >> 28)) * 0.25f;
++        for (int l = 0; l < 4; ++l) {
++          const auto* grid =
++              reinterpret_cast<const std::uint8_t*>(iq2xxs_grid + aux8[l]);
++          const std::uint8_t signs = ksigns_iq2xs[(aux32[1] >> 7 * l) & 127];
++          for (int j = 0; j < 8; ++j)
++            y[j] = db * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
++          y += 8;
++        }
++      }
++      return;
++    }
++    case 17: {  // IQ2_XS
++      const std::uint8_t* scales = x + 66;
++      for (int ib32 = 0; ib32 < 8; ++ib32) {
++        const float db[2] = {d * (0.5f + (scales[ib32] & 0xf)) * 0.25f,
++                             d * (0.5f + (scales[ib32] >> 4)) * 0.25f};
++        for (int l = 0; l < 4; ++l) {
++          std::uint16_t q;
++          std::memcpy(&q, x + 2 + 2 * (4 * ib32 + l), 2);
++          const auto* grid =
++              reinterpret_cast<const std::uint8_t*>(iq2xs_grid + (q & 511));
++          const std::uint8_t signs = ksigns_iq2xs[q >> 9];
++          for (int j = 0; j < 8; ++j)
++            y[j] = db[l / 2] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
++          y += 8;
++        }
++      }
++      return;
++    }
++    case 22: {  // IQ2_S
++      const std::uint8_t* qs = x + 2;
++      const std::uint8_t* qh = x + 66;
++      const std::uint8_t* scales = x + 74;
++      const std::uint8_t* signs = qs + 32;
++      for (int ib32 = 0; ib32 < 8; ++ib32) {
++        const float db[2] = {d * (0.5f + (scales[ib32] & 0xf)) * 0.25f,
++                             d * (0.5f + (scales[ib32] >> 4)) * 0.25f};
++        for (int l = 0; l < 4; ++l) {
++          const float dl = db[l / 2];
++          const auto* grid = reinterpret_cast<const std::uint8_t*>(
++              iq2s_grid + (qs[l] | (qh[ib32] << (8 - 2 * l) & 0x300)));
++          for (int j = 0; j < 8; ++j)
++            y[j] = dl * grid[j] * (signs[l] & kmask_iq2xs[j] ? -1.f : 1.f);
++          y += 8;
++        }
++        qs += 4;
++        signs += 4;
++      }
++      return;
++    }
++    case 18: {  // IQ3_XXS
++      const std::uint8_t* qs = x + 2;
++      const std::uint8_t* scales_and_signs = qs + 64;
++      for (int ib32 = 0; ib32 < 8; ++ib32) {
++        std::uint32_t aux32;
++        std::memcpy(&aux32, scales_and_signs + 4 * ib32, 4);
++        const float db = d * (0.5f + (aux32 >> 28)) * 0.5f;
++        for (int l = 0; l < 4; ++l) {
++          const std::uint8_t signs = ksigns_iq2xs[(aux32 >> 7 * l) & 127];
++          const auto* grid1 =
++              reinterpret_cast<const std::uint8_t*>(iq3xxs_grid + qs[2 * l + 0]);
++          const auto* grid2 =
++              reinterpret_cast<const std::uint8_t*>(iq3xxs_grid + qs[2 * l + 1]);
++          for (int j = 0; j < 4; ++j) {
++            y[j + 0] = db * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
++            y[j + 4] = db * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
++          }
++          y += 8;
++        }
++        qs += 8;
++      }
++      return;
++    }
++    case 21: {  // IQ3_S
++      const std::uint8_t* qs = x + 2;
++      const std::uint8_t* qh = x + 66;
++      const std::uint8_t* signs = x + 74;
++      const std::uint8_t* scales = x + 106;
++      for (int ib32 = 0; ib32 < 8; ib32 += 2) {
++        const float db1 = d * (1 + 2 * (scales[ib32 / 2] & 0xf));
++        const float db2 = d * (1 + 2 * (scales[ib32 / 2] >> 4));
++        for (int half = 0; half < 2; ++half) {
++          const float db = half ? db2 : db1;
++          for (int l = 0; l < 4; ++l) {
++            const auto* grid1 = reinterpret_cast<const std::uint8_t*>(
++                iq3s_grid + (qs[2 * l + 0] | ((qh[half] << (8 - 2 * l)) & 256)));
++            const auto* grid2 = reinterpret_cast<const std::uint8_t*>(
++                iq3s_grid + (qs[2 * l + 1] | ((qh[half] << (7 - 2 * l)) & 256)));
++            for (int j = 0; j < 4; ++j) {
++              y[j + 0] = db * grid1[j] * (signs[l] & kmask_iq2xs[j + 0] ? -1.f : 1.f);
++              y[j + 4] = db * grid2[j] * (signs[l] & kmask_iq2xs[j + 4] ? -1.f : 1.f);
++            }
++            y += 8;
++          }
++          qs += 8;
++          signs += 4;
++        }
++        qh += 2;
++      }
++      return;
++    }
++    case 23: {  // IQ4_XS
++      std::uint16_t scales_h;
++      std::memcpy(&scales_h, x + 2, 2);
++      const std::uint8_t* scales_l = x + 4;
++      const std::uint8_t* qs = x + 8;
++      for (int ib = 0; ib < 8; ++ib) {
++        const int ls = ((scales_l[ib / 2] >> 4 * (ib % 2)) & 0xf) |
++                       (((scales_h >> 2 * ib) & 3) << 4);
++        const float dl = d * (ls - 32);
++        for (int j = 0; j < 16; ++j) {
++          y[j + 0] = dl * kvalues_iq4nl[qs[j] & 0xf];
++          y[j + 16] = dl * kvalues_iq4nl[qs[j] >> 4];
++        }
++        y += 32;
++        qs += 16;
++      }
++      return;
++    }
++    case 13: {  // Q5_K
++      const float dmin = HalfAt(x + 2);
++      const std::uint8_t* scales = x + 4;
++      const std::uint8_t* qh = x + 16;
++      const std::uint8_t* ql = x + 48;
++      const auto scale_min = [&](int j, int* sc, int* m) {
++        if (j < 4) {
++          *sc = scales[j] & 63;
++          *m = scales[j + 4] & 63;
++        } else {
++          *sc = (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4);
++          *m = (scales[j + 4] >> 4) | ((scales[j - 0] >> 6) << 4);
++        }
++      };
++      int is = 0;
++      std::uint8_t u1 = 1, u2 = 2;
++      for (int j = 0; j < 256; j += 64) {
++        int sc, m;
++        scale_min(is + 0, &sc, &m);
++        const float d1 = d * sc;
++        const float m1 = dmin * m;
++        scale_min(is + 1, &sc, &m);
++        const float d2 = d * sc;
++        const float m2 = dmin * m;
++        for (int l = 0; l < 32; ++l)
++          *y++ = d1 * ((ql[l] & 0xF) + (qh[l] & u1 ? 16 : 0)) - m1;
++        for (int l = 0; l < 32; ++l)
++          *y++ = d2 * ((ql[l] >> 4) + (qh[l] & u2 ? 16 : 0)) - m2;
++        ql += 32;
++        is += 2;
++        u1 <<= 2;
++        u2 <<= 2;
++      }
++      return;
++    }
++    default:
++      std::abort();
++  }
++}
++#pragma clang fp contract(on)
++
++/// One weight row decoded and rounded to F16, as the kernel stages it.
++void DecodeRowRef(int qtype, const std::uint8_t* row, std::size_t k,
++                  float* out) {
++  if (qtype == 12 || qtype == 14) {
++    superroc_kq_decode_row_host(qtype, row, k, out);
++    return;
++  }
++  const std::size_t bb = BlockBytesHost(qtype);
++  for (std::size_t b = 0; b < k / 256; ++b) {
++    DecodeSuperblockRef(qtype, row + b * bb, out + b * 256);
++  }
++  for (std::size_t i = 0; i < k; ++i) {
++    out[i] = __half2float(__float2half(out[i]));
++  }
++}
++
+ void CheckHip(hipError_t error, const char* operation) {
+   if (error != hipSuccess) {
+     throw std::runtime_error(std::string(operation) + ": " +
+@@ -55,7 +271,7 @@ float HalfToFloat(std::uint16_t b) {
+ /// Random superblocks with scales in the range real files use.
+ std::vector<std::uint8_t> MakeWeights(int qtype, std::size_t rows,
+                                       std::size_t k, std::uint32_t seed) {
+-  const std::size_t bb = qtype == 12 ? 144 : 210;
++  const std::size_t bb = BlockBytesHost(qtype);
+   const std::size_t blocks = rows * (k / 256);
+   std::vector<std::uint8_t> w(blocks * bb);
+   for (std::size_t b = 0; b < blocks; ++b) {
+@@ -67,12 +283,14 @@ std::vector<std::uint8_t> MakeWeights(int qtype, std::size_t rows,
+                                   static_cast<float>(NextRandom(&seed) % 1000) /
+                                   1000.0F;
+     const std::uint16_t dh = HalfBits(d);
+-    if (qtype == 12) {
++    if (qtype == 12 || qtype == 13) {
+       const std::uint16_t mh = HalfBits(d * 0.5F);
+       std::memcpy(p, &dh, 2);
+       std::memcpy(p + 2, &mh, 2);
+-    } else {
++    } else if (qtype == 14) {
+       std::memcpy(p + 208, &dh, 2);
++    } else {
++      std::memcpy(p, &dh, 2);  // the i-quants keep d first
+     }
+   }
+   return w;
+@@ -157,7 +375,7 @@ int RunCase(int qtype, std::size_t m, std::size_t k, std::uint32_t tile_rows,
+   bool same_bits = std::memcmp(first.data(), out.data(), out.size() * 2) == 0;
+   // 64-token tiles: the register-weight kernel on the same tiles (skipped
+   // rows included) gives the same bits.
+-  if (tile_rows == 64) {
++  if (tile_rows == 64 && (qtype == 12 || qtype == 14)) {
+     up(dout, out.data(), out.size() * 2, "out");
+     std::vector<std::uint16_t> reg(out.size());
+     if (superroc_kq_routed_reg_f16(
+@@ -180,14 +398,14 @@ int RunCase(int qtype, std::size_t m, std::size_t k, std::uint32_t tile_rows,
+     same_bits = same_bits && reg_same;
+   }
+ 
+-  const std::size_t row_bytes = (k / 256) * (qtype == 12 ? 144 : 210);
++  const std::size_t row_bytes = (k / 256) * BlockBytesHost(qtype);
+   std::vector<float> wdec(m * k);
+   int bad = 0;
+   double worst = 0.0;
+   std::vector<char> written(out.size() / m, 0);
+   for (int e = 0; e < experts; ++e) {
+     for (std::size_t r = 0; r < m; ++r) {
+-      superroc_kq_decode_row_host(
++      DecodeRowRef(
+           qtype, w.data() + (static_cast<std::size_t>(e) * m + r) * row_bytes,
+           k, wdec.data() + r * k);
+     }
+@@ -247,6 +465,111 @@ int RunCase(int qtype, std::size_t m, std::size_t k, std::uint32_t tile_rows,
+   return bad ? 1 : 0;
+ }
+ 
++/// Facthhorium: the F32 reference kernel against unrounded host decodes and
++/// double sums, at an F32 tolerance.
++int RunRefCase(int qtype, std::size_t m, std::size_t k, std::uint32_t tile_rows,
++               std::uint32_t seed) {
++  const int experts = 4;
++  const int counts[experts] = {3, static_cast<int>(tile_rows) + 5, 0, 40};
++  std::vector<std::int32_t> bounds(experts + 1, 0);
++  for (int e = 0; e < experts; ++e) bounds[e + 1] = bounds[e] + counts[e];
++  const int total = bounds[experts];
++  const int x_rows = total + 3;
++  std::vector<std::int32_t> rows_in(total), rows_out(total), tiles;
++  for (int c = 0; c < total; ++c) {
++    rows_in[c] = (c * 5 + 1) % x_rows;
++    rows_out[c] = (c % 7 == 3) ? -1 : (total - 1 - c);
++  }
++  for (int e = 0; e < experts; ++e)
++    for (int j = 0; j * static_cast<int>(tile_rows) < counts[e]; ++j)
++      tiles.push_back(e | (j << 16));
++  const auto w =
++      MakeWeights(qtype, static_cast<std::size_t>(experts) * m, k, seed);
++  std::vector<float> x(static_cast<std::size_t>(x_rows) * k);
++  for (auto& v : x)
++    v = (static_cast<float>(NextRandom(&seed) % 20001) - 10000.0F) / 4999.0F;
++  std::vector<float> out(static_cast<std::size_t>(total) * m, 12345.0F);
++  void *dw, *dx, *dout, *dtiles, *dbounds, *din, *dro;
++  CheckHip(hipMalloc(&dw, w.size()), "malloc");
++  CheckHip(hipMalloc(&dx, x.size() * 4), "malloc");
++  CheckHip(hipMalloc(&dout, out.size() * 4), "malloc");
++  CheckHip(hipMalloc(&dtiles, tiles.size() * 4 + 4), "malloc");
++  CheckHip(hipMalloc(&dbounds, bounds.size() * 4), "malloc");
++  CheckHip(hipMalloc(&din, rows_in.size() * 4), "malloc");
++  CheckHip(hipMalloc(&dro, rows_out.size() * 4), "malloc");
++  const auto up = [](void* d, const void* h, std::size_t n) {
++    CheckHip(hipMemcpy(d, h, n, hipMemcpyHostToDevice), "up");
++  };
++  up(dw, w.data(), w.size());
++  up(dx, x.data(), x.size() * 4);
++  up(dout, out.data(), out.size() * 4);
++  up(dtiles, tiles.data(), tiles.size() * 4);
++  up(dbounds, bounds.data(), bounds.size() * 4);
++  up(din, rows_in.data(), rows_in.size() * 4);
++  up(dro, rows_out.data(), rows_out.size() * 4);
++  if (superroc_kq_routed_ref_f32(
++          qtype, dw, static_cast<const float*>(dx),
++          static_cast<const std::int32_t*>(dtiles),
++          static_cast<std::uint32_t>(tiles.size()), tile_rows,
++          static_cast<const std::int32_t*>(dbounds),
++          static_cast<const std::int32_t*>(din),
++          static_cast<const std::int32_t*>(dro), static_cast<float*>(dout), m,
++          k, nullptr) != 0) {
++    std::fprintf(stderr, "reference launch refused\n");
++    return 1;
++  }
++  CheckHip(hipDeviceSynchronize(), "sync");
++  CheckHip(hipMemcpy(out.data(), dout, out.size() * 4, hipMemcpyDeviceToHost),
++           "back");
++  const std::size_t bb = BlockBytesHost(qtype);
++  const std::size_t row_bytes = (k / 256) * bb;
++  std::vector<float> wrow(k);
++  int bad = 0;
++  double worst = 0.0;
++  std::vector<char> written(total, 0);
++  for (int e = 0; e < experts; ++e) {
++    for (int c = bounds[e]; c < bounds[e + 1]; ++c) {
++      if (rows_out[c] < 0) continue;
++      written[rows_out[c]] = 1;
++      for (std::size_t r = 0; r < m; ++r) {
++        const std::uint8_t* row =
++            w.data() + (static_cast<std::size_t>(e) * m + r) * row_bytes;
++        for (std::size_t b = 0; b < k / 256; ++b)
++          DecodeSuperblockRef(qtype, row + b * bb, wrow.data() + b * 256);
++        double ref = 0.0, mag = 0.0;
++        for (std::size_t i = 0; i < k; ++i) {
++          const double p = static_cast<double>(wrow[i]) *
++                           x[static_cast<std::size_t>(rows_in[c]) * k + i];
++          ref += p;
++          mag += std::fabs(p);
++        }
++        const double got = out[static_cast<std::size_t>(rows_out[c]) * m + r];
++        const double err = std::fabs(got - ref);
++        worst = std::max(worst, err / (mag + 1e-12));
++        if (err > 2e-5 * mag + 1e-9 && bad++ < 5)
++          std::fprintf(stderr, "ref q%d row %d col %zu: got %.9g want %.9g\n",
++                       qtype, c, r, got, ref);
++      }
++    }
++  }
++  for (int rr = 0; rr < total; ++rr) {
++    if (written[rr]) continue;
++    for (std::size_t r = 0; r < m; ++r)
++      if (out[static_cast<std::size_t>(rr) * m + r] != 12345.0F && bad++ < 5)
++        std::fprintf(stderr, "ref: unwritten row %d changed\n", rr);
++  }
++  std::printf("ref q%d m=%zu k=%zu tile=%u: %s (worst err/|sum| %.2e)\n",
++              qtype, m, k, tile_rows, bad ? "FAIL" : "ok", worst);
++  (void)hipFree(dw);
++  (void)hipFree(dx);
++  (void)hipFree(dout);
++  (void)hipFree(dtiles);
++  (void)hipFree(dbounds);
++  (void)hipFree(din);
++  (void)hipFree(dro);
++  return bad ? 1 : 0;
++}
++
+ /// Dense mode: out[t][r] F32 for every token row.
+ int RunDense(int qtype, std::size_t m, std::size_t k, std::size_t n,
+              std::uint32_t seed, bool host_check = true) {
+@@ -787,9 +1110,22 @@ int main(int argc, char** argv) {
+     // The 256-token tile (512 x 2048 at 2048 tokens) on both quantizations.
+     fails += RunDense(qtype, 512, 2048, 2048, seed += 977, false);
+   }
++  // Facthhorium: GSQ-RCO's expert types on the per-stage loop, both expert
++  // shapes (down 2048 x 512, gate/up 512 x 2048), every tile height.
++  for (int qtype : {13, 16, 17, 18, 21, 22, 23}) {
++    for (std::uint32_t tile : {16U, 48U, 64U, 128U}) {
++      fails += RunCase(qtype, 2048, 512, tile, seed += 977);
++    }
++    fails += RunCase(qtype, 512, 2048, 64, seed += 977);
++    fails += RunCase(qtype, 512, 2048, 128, seed += 977);
++    fails += RunCase(qtype, 2048, 256, 16, seed += 977);
++    fails += RunRefCase(qtype, 512, 2048, 128, seed += 977);
++    fails += RunRefCase(qtype, 2048, 512, 16, seed += 977);
++    fails += RunRefCase(qtype, 2048, 512, 48, seed += 977);
++  }
+   superroc_kq_reference_layout(0);
+   fails += TileChoiceCases();
+-  if (superroc_kq_routed_supported(13, 64, 2048, 512) != 0 ||
++  if (superroc_kq_routed_supported(20, 64, 2048, 512) != 0 ||
+       superroc_kq_routed_supported(12, 32, 2048, 512) != 0 ||
+       superroc_kq_routed_supported(12, 64, 2000, 512) != 0) {
+     std::fprintf(stderr, "supported() accepts a shape it does not serve\n");

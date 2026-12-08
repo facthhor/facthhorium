@@ -11,7 +11,7 @@ set -euo pipefail
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(dirname "$HERE")
 UPSTREAM=https://github.com/kingjones30/superroc
-COMMIT=f3e9ad9a27db36764086beb165ecf63d82c62801  # release 0.22.2
+COMMIT=317082b4bc8f0a1ffecb06e34baab16d0550d74a  # release 0.22.7 (v0.22.7 and its docs commit)
 PATCH="$HERE/facthhorium-qwen4.patch"
 SRC=${SUPERROC_SRC:-$ROOT/build/superroc}
 JOBS=${JOBS:-$(nproc)}

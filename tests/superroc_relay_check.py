@@ -128,7 +128,7 @@ def settings_checks():
     base = {"FACTHHORIUM_MODEL": "qwen4"}
     s = superroc.read_settings(base)
     check("defaults", (s["kv"], s["context"], s["draft_depth"], s["vision"], s["prefill_chunk"], s["effort"]),
-          ("q8", 327680, 2, "on", 2048, "high"))
+          ("q8", 307200, 2, "on", 4096, "high"))
     check("default weights: GSQ", (s["weights"], s["preset"]), ("gsq-iq3xxs", "qwen4-gsq-iq3xxs-q8"))
     ud = superroc.read_settings(dict(base, FACTHHORIUM_WEIGHTS="ud-iq4xs"))
     check("ud weights: their own tested context", (ud["preset"], ud["context"]), ("qwen4-ud-iq4xs-q8", 225280))
@@ -177,7 +177,7 @@ def settings_checks():
             command = superroc.engine_command(superroc.read_settings(base), "qwen4-35b-a3b", 9999, env)
             text = " ".join(command)
             check("command: Q8 KV switch", "FACTHHORIUM_KV_Q8=1" in command, True)
-            check("command: mounts real paths, not the symlinks", f"{real}/mtp-Qwen4-35B-A3B-Q8_0.gguf:" in text, True)
+            check("command: mounts real paths, not the symlinks", f"{real}/mtp-Qwen4-35B-A3B-Q8_0-1207.gguf:" in text, True)
             paths = superroc.files(superroc.read_settings(base))
             check("command: both shards in /models",
                   all(f"/models/{Path(paths[k]).name}:ro" in text for k in ("model", "table")), True)
@@ -189,7 +189,7 @@ def settings_checks():
             check("gsq: its own shard 1", "/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf:ro" in gsq_text
                   and "-m /models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" in gsq_text, True)
             check("command: MTP depth 2", "--draft-tokens 2" in text and "--speculative mtp" in text, True)
-            check("command: context and port", "--context 327680" in text and "-p 9999" in text, True)
+            check("command: context and port", "--context 307200" in text and "-p 9999" in text, True)
             lean = superroc.engine_command(superroc.read_settings(dict(base, FACTHHORIUM_VISION="off",
                                                                         FACTHHORIUM_DRAFT_DEPTH="0",
                                                                         FACTHHORIUM_KV="f16")), "m", 1, env)
@@ -201,7 +201,7 @@ def settings_checks():
             pooled = superroc.engine_command(superroc.read_settings(dict(base, FACTHHORIUM_SESSIONS="2")), "m", 1, env)
             check("two sessions: pool switch, --sessions 2, the pool as --context",
                   ("FACTHHORIUM_KV_SHARED=1" in pooled, "--sessions 2" in " ".join(pooled),
-                   "--context 327680" in " ".join(pooled)), (True, True, True))
+                   "--context 307200" in " ".join(pooled)), (True, True, True))
             (params / Path(paths["table"]).name).unlink()
             try:
                 superroc.engine_command(superroc.read_settings(base), "m", 1, env)

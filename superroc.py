@@ -41,7 +41,9 @@ WEIGHTS = {
 DEFAULT_WEIGHTS = "gsq-iq3xxs"
 # Shared by both trunks. Super ROC reads the BF16 projector only.
 SHARED_FILES = {
-    "mtp": "parameter/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+    # v0.6: Qwen's December 7 MTP update (ggml-org Q8_0 sidecar, revision a13293c9b6e0); the earlier head is
+    # parameter/mtp-Qwen4-35B-A3B-Q8_0.gguf.
+    "mtp": "parameter/mtp-Qwen4-35B-A3B-Q8_0-1207.gguf",
     "mmproj": "parameter/mmproj-Qwen4-35B-A3B-BF16.gguf",
 }
 
@@ -57,8 +59,10 @@ MAX_CONTEXT = 1048576
 # The default context per weights and KV format, tested on a 32 GB Radeon 8060S machine with vision and MTP
 # depth 2 (2026-12-06): GSQ with Q8 at 327,680 leaves about 4 GiB of system memory available; UD-IQ4_XS with Q8 at
 # 225,280 left 2.0-2.2 GB. FP16 was tested to 65,536 on UD-IQ4_XS (GSQ needs less memory than that).
+# v0.6 (2026-12-08): GSQ's default is 307,200. The 4,096-token prefill chunk (+20% prefill at 32K) takes 0.56 GiB
+# more; 20,480 fewer rows give 0.24 GiB back (net +0.32 GiB against v0.5.4).
 TESTED_CONTEXT = {
-    ("gsq-iq3xxs", "q8"): 327680,
+    ("gsq-iq3xxs", "q8"): 307200,
     ("gsq-iq3xxs", "f16"): 65536,
     ("ud-iq4xs", "q8"): 225280,
     ("ud-iq4xs", "f16"): 65536,
@@ -111,7 +115,7 @@ def read_settings(environ):
     max_tokens = integer("FACTHHORIUM_MAX_TOKENS", min(32768, context // 2), 1, context - 1)
     # MTP proposes this many tokens per step; 2 is the tested depth, 0 turns the drafter off.
     depth = integer("FACTHHORIUM_DRAFT_DEPTH", 2, 0, 3)
-    chunk = integer("FACTHHORIUM_PREFILL_CHUNK", 2048, PREFILL_CHUNKS[0], PREFILL_CHUNKS[-1])
+    chunk = integer("FACTHHORIUM_PREFILL_CHUNK", 4096, PREFILL_CHUNKS[0], PREFILL_CHUNKS[-1])
     if chunk not in PREFILL_CHUNKS:
         raise SystemExit(f"FACTHHORIUM_PREFILL_CHUNK={chunk} must be one of {', '.join(map(str, PREFILL_CHUNKS))}")
     return {
@@ -180,6 +184,14 @@ def engine_command(settings, model_id, port, environ):
     engine_env = {
         "LFN_PREFILL_CHUNK": str(settings["prefill_chunk"]),
         "FACTHHORIUM_CACHE_HEADROOM_MIB": str(CACHE_HEADROOM_MIB),
+        # v0.6 (2026-12-08, Super ROC 0.22.7): upstream's exact Qwen4 recipe (overlapped n-gram reads, MoE epilogue
+        # folded into the combine, one-launch attention prep: wikitext PPL and argmax hits bit-identical); sampled
+        # requests drafted for the chats decoding now (FACTHHORIUM_MTP_SAMPLED_LIVE, the fork's switch); the F16
+        # K-quant routes off (not exact, and no faster on GSQ's i-quant experts).
+        "SUPERROC_RECIPE": "family",
+        "FACTHHORIUM_MTP_SAMPLED_LIVE": "1",
+        "SUPERROC_FN_KQ_DENSE": "0",
+        "SUPERROC_FN_KQ_EXPERTS": "0",
     }
     if settings["kv"] == "q8":
         engine_env["FACTHHORIUM_KV_Q8"] = "1"

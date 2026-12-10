@@ -192,6 +192,20 @@ def engine_command(settings, model_id, port, environ):
         "FACTHHORIUM_MTP_SAMPLED_LIVE": "1",
         "SUPERROC_FN_KQ_DENSE": "0",
         "SUPERROC_FN_KQ_EXPERTS": "0",
+        # v0.6.1 (2026-12-10): the model sometimes samples a split of its own text that the tokenizer does not make
+        # (`<` `Carried` where re-tokenizing gives `<Car` `ried`); the client sends the reply back as text, so the
+        # next turn missed the chat's live state and read the whole conversation again (96 s at 122K). The patch's
+        # FACTHHORIUM_REALIGN_REPLY swaps the generated tokens back in when they spell the same bytes, and the turn
+        # continues its state. (A turn that still misses now reclaims its own chat's slot instead of evicting
+        # another chat; that part needs no switch.)
+        "FACTHHORIUM_REALIGN_REPLY": "1",
+        # v0.6.1: the n-gram table (11.5 GB on disk) is read one 4 KiB direct page per row, through a row cache.
+        # Upstream's cache is direct-mapped, 1,048,576 rows (~88 MB); a 140K-token chat gathers ~1.2M distinct
+        # rows, so a chat read again after an eviction or a miss still fetched ~45% of its rows from the SSD.
+        # 200 MiB in 8-way LRU sets (2.7M rows, ~112 MB more RAM) serves 98% of such a re-read from memory
+        # (verification/v0.6.1-preview.md). Rows stay in their quantized form.
+        "FACTHHORIUM_NGRAM_CACHE_MIB": "200",
+        "FACTHHORIUM_NGRAM_CACHE_WAYS": "8",
     }
     if settings["weights"] == "gsq-iq3xxs":
         # GSQ's routed experts (i-quants, Q4_K-Q6_K) read prompts on the F16 matrix-core kernel (the patch's

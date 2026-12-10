@@ -58,7 +58,7 @@ index 0513cc9..82f2e97 100644
    // Stop at a piece boundary, drain its completion and release source pins.
    // Retained partial ranges stay borrowed and can finish in the foreground.
 diff --git a/src/cli/serve/component_text_cache.cpp b/src/cli/serve/component_text_cache.cpp
-index e868944..0a261cf 100644
+index e868944..bb9651e 100644
 --- a/src/cli/serve/component_text_cache.cpp
 +++ b/src/cli/serve/component_text_cache.cpp
 @@ -12,6 +12,7 @@
@@ -69,7 +69,17 @@ index e868944..0a261cf 100644
  #include <utility>
  
  #include "src/cache/disk_catalog.hpp"
-@@ -408,14 +409,97 @@ struct ComponentTextCache::Impl {
+@@ -178,6 +179,9 @@ struct ComponentTextCache::Impl {
+     // The live frontier's prompt, to tell whether any checkpoint covers it.
+     std::vector<cache::Token> live_tokens;
+     cache::Identity live_input;
++    // FACTHHORIUM: how many of live_tokens were the prompt of the request
++    // that left them; the rest is the reply it generated.
++    std::size_t live_prompt{};
+     // Acquisition order; cold assignment replaces the oldest live frontier.
+     std::uint64_t used{};
+     bool busy{};
+@@ -408,14 +412,154 @@ struct ComponentTextCache::Impl {
                       " automatic_bytes=" + std::to_string(automatic_bytes) +
                       " max_bytes=" + std::to_string(max_bytes) +
                       " disk_capacity_bytes=" + std::to_string(disk_capacity));
@@ -137,6 +147,7 @@ index e868944..0a261cf 100644
 +        index.Erase(*victim->live);
 +        victim->live.reset();
 +        victim->live_tokens.clear();
++        victim->live_prompt = 0;
 +      }
 +    }
 +    bool freed = false;
@@ -164,9 +175,373 @@ index e868944..0a261cf 100644
 +                       " short_bytes=" + std::to_string(short_bytes));
 +    return freed;
 +  }
++  // FACTHHORIUM: the idle slot holding the stale state of the chat that sent
++  // `prompt`, for a request that continues no live frontier. It is the slot
++  // whose live frontier this prompt follows through the frontier's own prompt
++  // (the history its reply was generated from) and then leaves inside that
++  // reply: the client sent the reply back tokenized another way (the model
++  // sampled a split the tokenizer does not make), cut or edited it, or asked
++  // for it again. Only that client's history agrees with a reply the engine
++  // generated, and a model with recurrent state cannot rewind a frontier to
++  // the divergence, so only a return to the old history could continue it;
++  // another chat's frontier, one sharing only a system prompt or a branch
++  // made before the reply, leaves earlier and is never chosen. Taking this slot frees its
++  // rows of the shared KV pool at once, instead of keeping them until the
++  // pool is short and an idle chat that still has a next turn is evicted.
++  // The deepest agreement wins. Only slots that hold shared storage (the
++  // Qwen4 KV pool) take part, so other models keep the cold-slot order.
++  // Requires the serving mutex.
++  struct OwnStaleFrontier {
++    Entry* entry{};
++    std::size_t index{}, common{}, bytes{};
++  };
++  std::optional<OwnStaleFrontier> FindOwnStaleFrontier(
++      std::span<const cache::Token> prompt,
++      const cache::InputIdentity& input) const {
++    std::optional<OwnStaleFrontier> own;
++    for (std::size_t i = 0; i < entries.size(); ++i) {
++      auto& candidate = *entries[i];
++      const auto& tokens = candidate.live_tokens;
++      if (candidate.busy || !candidate.live || candidate.live_prompt == 0 ||
++          tokens.size() <= candidate.live_prompt)
++        continue;
++      const auto limit = std::min(tokens.size(), prompt.size());
++      const auto common = static_cast<std::size_t>(
++          std::mismatch(tokens.begin(), tokens.begin() + limit, prompt.begin())
++              .first -
++          tokens.begin());
++      // Before the reply: another chat or a branch. All of it: a live
++      // continuation the lookup did not select (an input differs).
++      if (common < candidate.live_prompt || common >= tokens.size())
++        continue;
++      // The index's own test for a stored record: inputs (images) agree at
++      // the frontier's full boundary.
++      const auto inputs = tokens.size() <= prompt.size()
++                              ? input.At(tokens.size())
++                              : input.Complete();
++      if (!std::ranges::equal(inputs, candidate.live_input))
++        continue;
++      const auto* slot = candidate.slot->Resident();
++      const auto bytes =
++          slot ? resources->adapter->StorageBytes(*slot) : std::size_t{0};
++      if (bytes == 0)
++        continue;
++      if (!own || common > own->common)
++        own = OwnStaleFrontier{&candidate, i, common, bytes};
++    }
++    return own;
++  }
    std::unique_ptr<cache::Stream> Stream() {
      auto stream = resources->stream();
      if (!stream)
+@@ -885,6 +1029,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
+   Impl::Entry* entry = nullptr;
+   std::optional<cache::BorrowedLocation> live;
+   std::size_t common = 0;
++  std::optional<Impl::OwnStaleFrontier> own;
++  std::size_t own_tokens = 0, own_prompt = 0;
+   {
+     const std::lock_guard lock(impl_->mutex);
+     if (impl_->catalog)
+@@ -904,6 +1050,18 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
+         live = location;
+       }
+     }
++    if (!entry && reuse) {
++      // FACTHHORIUM: a request that continues no live frontier lands in the
++      // slot of its own chat's stale frontier, which frees that slot's KV
++      // pool rows now rather than evicting another chat later
++      // (FindOwnStaleFrontier).
++      own = impl_->FindOwnStaleFrontier(prompt, input);
++      if (own) {
++        entry = own->entry;
++        own_tokens = entry->live_tokens.size();
++        own_prompt = entry->live_prompt;
++      }
++    }
+     if (!entry) {
+       // A frontier far beyond every checkpoint of its prompt is the only
+       // copy of that work, as for a conversation larger than the RAM budget
+@@ -957,8 +1115,17 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
+       impl_->index.Erase(*entry->live);
+       entry->live.reset();
+       entry->live_tokens.clear();
++      entry->live_prompt = 0;
+     }
+   }
++  if (own)
++    Logger::Info("cache",
++                 "schema=component-cache-v1 event=kv_pool_reclaim_own slot=" +
++                     std::to_string(own->index + 1) +
++                     " live_tokens=" + std::to_string(own_tokens) +
++                     " reply_from=" + std::to_string(own_prompt) +
++                     " common_tokens=" + std::to_string(own->common) +
++                     " bytes=" + std::to_string(own->bytes));
+   std::unique_ptr<Lease> lease;
+   try {
+     auto slot = entry->slot->Acquire(live);
+@@ -1243,6 +1410,161 @@ std::size_t ComponentTextCache::CachedPrefixTokens(
+   return common ? impl_->index.CommonPrefixTokens(query)
+                 : impl_->index.CachedPrefixTokens(query);
+ }
++std::optional<std::size_t> RealignedPromptTokens(
++    std::span<const ContinuationToken> frontier,
++    std::span<const ContinuationToken> prompt,
++    const std::function<std::optional<std::string>(ContinuationToken)>&
++        bytes) {
++  // `ahead` holds the bytes one side has spelled past the other: the
++  // frontier's when frontier_ahead, else the prompt's. Empty: aligned.
++  std::string ahead;
++  bool frontier_ahead = false;
++  std::size_t f = 0, p = 0;
++  const auto spell =
++      [&](ContinuationToken token) -> std::optional<std::string> {
++    auto text = bytes(token);
++    if (!text || text->empty())
++      return std::nullopt;
++    return text;
++  };
++  // The side behind spells `text`; false when it disagrees with `ahead`.
++  const auto consume = [&](const std::string& text, bool by_frontier) {
++    if (text.size() <= ahead.size()) {
++      if (ahead.compare(0, text.size(), text) != 0)
++        return false;
++      ahead.erase(0, text.size());
++      return true;
++    }
++    if (text.compare(0, ahead.size(), ahead) != 0)
++      return false;
++    ahead = text.substr(ahead.size());
++    frontier_ahead = by_frontier;
++    return true;
++  };
++  while (true) {
++    if (ahead.empty()) {
++      if (f == frontier.size())
++        return p;
++      if (p == prompt.size())
++        return std::nullopt;
++      if (frontier[f] == prompt[p]) {
++        ++f;
++        ++p;
++        continue;
++      }
++      auto text = spell(frontier[f++]);
++      if (!text)
++        return std::nullopt;
++      ahead = std::move(*text);
++      frontier_ahead = true;
++    } else if (frontier_ahead) {
++      if (p == prompt.size())
++        return std::nullopt;
++      const auto text = spell(prompt[p++]);
++      if (!text || !consume(*text, false))
++        return std::nullopt;
++    } else {
++      // A frontier that ends inside a prompt token leaves no boundary.
++      if (f == frontier.size())
++        return std::nullopt;
++      const auto text = spell(frontier[f++]);
++      if (!text || !consume(*text, true))
++        return std::nullopt;
++    }
++  }
++}
++bool FacthhoriumRealignReply() {
++  static const bool value = [] {
++    const char* v = ::superroc::core::GetEnv("FACTHHORIUM_REALIGN_REPLY");
++    const bool on = v != nullptr && std::strcmp(v, "1") == 0;
++    if (on)
++      std::fprintf(stderr,
++                   "FACTHHORIUM_REALIGN_REPLY 1 (a reply sent back tokenized "
++                   "another way continues its live frontier)\n");
++    return on;
++  }();
++  return value;
++}
++std::optional<ComponentTextCache::ReplyRealignment>
++ComponentTextCache::RealignReply(std::span<const ContinuationToken> prompt,
++                                 const TextPromptContext* context) const {
++  if (context &&
++      (!context->cache_identity.empty() || !context->cache_prefixes.empty()))
++    return std::nullopt;
++  struct Candidate {
++    std::vector<ContinuationToken> tail;  // the frontier from `common` on
++    std::size_t slot, common, tokens;
++  };
++  std::vector<Candidate> candidates;
++  {
++    const std::lock_guard lock(impl_->mutex);
++    // What the prompt reuses as it is: realigning to a frontier no deeper
++    // gains nothing.
++    const auto input = Inputs(prompt.size(), context);
++    auto reused = static_cast<std::size_t>(impl_->index.CachedPrefixTokens(
++        cache::PrefixQuery{impl_->identity, prompt, input}));
++    for (std::size_t i = 0; i < impl_->entries.size(); ++i) {
++      const auto& entry = *impl_->entries[i];
++      const auto& tokens = entry.live_tokens;
++      if (entry.busy || !entry.live || !entry.live_input.empty() ||
++          tokens.empty())
++        continue;
++      const auto limit = std::min(tokens.size(), prompt.size());
++      const auto common = static_cast<std::size_t>(
++          std::mismatch(tokens.begin(), tokens.begin() + limit, prompt.begin())
++              .first -
++          tokens.begin());
++      if (common == tokens.size())
++        reused = std::max(reused, common);
++      else
++        candidates.push_back(
++            {{tokens.begin() + static_cast<std::ptrdiff_t>(common),
++              tokens.end()},
++             i + 1,
++             common,
++             tokens.size()});
++    }
++    std::erase_if(candidates,
++                  [&](const Candidate& c) { return c.tokens <= reused; });
++  }
++  // The byte walk runs outside the serving mutex: it reads token text for
++  // as much of the conversation as follows the divergence.
++  std::ranges::sort(candidates, std::greater{}, &Candidate::common);
++  const auto bytes = [this](ContinuationToken token) {
++    return impl_->runner->TextTokenBytes(token);
++  };
++  std::optional<ReplyRealignment> realigned;
++  for (const auto& candidate : candidates) {
++    const auto replaced = RealignedPromptTokens(
++        candidate.tail, prompt.subspan(candidate.common), bytes);
++    if (!replaced)
++      continue;
++    ReplyRealignment result;
++    const auto rest = candidate.common + *replaced;
++    result.prompt.reserve(candidate.tokens + (prompt.size() - rest));
++    result.prompt.assign(prompt.begin(), prompt.begin() + candidate.common);
++    result.prompt.insert(result.prompt.end(), candidate.tail.begin(),
++                         candidate.tail.end());
++    result.prompt.insert(result.prompt.end(), prompt.begin() + rest,
++                         prompt.end());
++    result.slot = candidate.slot;
++    result.diverged_at = candidate.common;
++    result.replaced_tokens = *replaced;
++    result.frontier_tokens = candidate.tokens;
++    realigned = std::move(result);
++    break;
++  }
++  if (realigned)
++    Logger::Info("cache",
++                 "schema=component-cache-v1 event=reply_realigned slot=" +
++                     std::to_string(realigned->slot) + " frontier_tokens=" +
++                     std::to_string(realigned->frontier_tokens) +
++                     " diverged_at=" + std::to_string(realigned->diverged_at) +
++                     " prompt_tokens=" + std::to_string(prompt.size()) +
++                     " realigned_tokens=" +
++                     std::to_string(realigned->prompt.size()));
++  return realigned;
++}
+ ComponentTextCache::Lease::Lease(std::unique_ptr<Impl> impl)
+     : impl_(std::move(impl)) {}
+ ComponentTextCache::Lease::~Lease() {
+@@ -1595,6 +1917,7 @@ std::size_t ComponentTextCache::Lease::Commit(
+   {
+     const std::lock_guard lock(impl_->cache->mutex);
+     impl_->entry->live_tokens = live;
++    impl_->entry->live_prompt = impl_->prompt.size();
+     impl_->entry->live_input = At(impl_->input, impl_->prompt.size());
+     impl_->entry->live = impl_->cache->index.Insert(cache::LiveFrontier{
+         location, std::move(live), impl_->cache->identity,
+diff --git a/src/cli/serve/component_text_cache.hpp b/src/cli/serve/component_text_cache.hpp
+index f9fb80e..48f3db1 100644
+--- a/src/cli/serve/component_text_cache.hpp
++++ b/src/cli/serve/component_text_cache.hpp
+@@ -4,6 +4,9 @@
+ #include <functional>
+ #include <memory>
+ #include <optional>
++#include <span>
++#include <string>
++#include <vector>
+ 
+ #include "src/cache/checkpoint.hpp"
+ #include "src/cache/streaming.hpp"
+@@ -53,9 +56,30 @@ struct ComponentCacheResources {
+   std::size_t transfer_batch_size{1};
+ };
+ 
++/// FACTHHORIUM: how many leading tokens of `prompt` spell exactly the bytes
++/// of all of `frontier`, ending on a token boundary on both sides, or nullopt.
++/// Equal tokens at aligned points always match (control tokens only so);
++/// elsewhere tokens are compared by `bytes`, and a token it has no bytes for
++/// (nullopt or empty) ends the match.
++[[nodiscard]] std::optional<std::size_t> RealignedPromptTokens(
++    std::span<const ContinuationToken> frontier,
++    std::span<const ContinuationToken> prompt,
++    const std::function<std::optional<std::string>(ContinuationToken)>& bytes);
++/// FACTHHORIUM_REALIGN_REPLY=1: the scheduler realigns prompts to the live
++/// frontier they re-spell (ComponentTextCache::RealignReply). Read once.
++[[nodiscard]] bool FacthhoriumRealignReply();
++
+ class ComponentTextCache {
+ public:
+   struct Impl;
++  /// FACTHHORIUM: a prompt rewritten to continue a live frontier.
++  struct ReplyRealignment {
++    std::vector<ContinuationToken> prompt;
++    std::size_t slot{};             ///< 1-based, as kv_pool_evict logs it
++    std::size_t diverged_at{};      ///< first prompt token that differed
++    std::size_t replaced_tokens{};  ///< prompt tokens from there, now
++    std::size_t frontier_tokens{};  ///< the frontier's tokens (all reused)
++  };
+   class Lease {
+   public:
+     struct Impl;
+@@ -126,6 +150,22 @@ public:
+   [[nodiscard]] std::size_t CachedPrefixTokens(
+       std::span<const ContinuationToken>, const TextPromptContext*,
+       bool common = false) const;
++  /// FACTHHORIUM: a client sends a reply back as text, and the model may
++  /// have sampled a split of that text the tokenizer does not make (`<`
++  /// `Carried` where it makes `<Car` `ried`). The prompt then diverges from
++  /// the live frontier that holds the reply, and a model with recurrent
++  /// state reads the whole conversation again. When the frontier's tokens
++  /// from the divergence on spell exactly the bytes of the prompt's next
++  /// tokens (RealignedPromptTokens, with TextModelRunner::TextTokenBytes),
++  /// this returns the prompt with those tokens replaced by the frontier's,
++  /// which then continues it: the model reads the text it generated as it
++  /// generated it, as on every turn whose reply re-tokenizes the same. The
++  /// deepest such frontier wins; none when a live frontier already
++  /// continues as it is, or the prompt or frontier carries images (their
++  /// inputs are placed by token position).
++  [[nodiscard]] std::optional<ReplyRealignment> RealignReply(
++      std::span<const ContinuationToken> prompt,
++      const TextPromptContext* context) const;
+   [[nodiscard]] std::size_t capacity() const noexcept;
+ 
+ private:
+diff --git a/src/cli/serve/inference_backend.cpp b/src/cli/serve/inference_backend.cpp
+index dcd10e0..fda74c4 100644
+--- a/src/cli/serve/inference_backend.cpp
++++ b/src/cli/serve/inference_backend.cpp
+@@ -4313,6 +4313,19 @@ public:
+     return model_->tokenizer().Decode(tokens);
+   }
+ 
++  // FACTHHORIUM: reply realignment reads ordinary tokens as their bytes;
++  // control tokens and ids outside the vocabulary only match themselves.
++  [[nodiscard]] std::optional<std::string> TextTokenBytes(
++      TextRunnerToken token) const override {
++    const auto& tokenizer = model_->tokenizer();
++    if (tokenizer.IsSpecialToken(token))
++      return std::nullopt;
++    auto bytes = tokenizer.DecodeTokenCopy(token);
++    if (bytes.empty())
++      return std::nullopt;
++    return bytes;
++  }
++
+   [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
+     throw std::logic_error(
+         "Flash-Next execution slots are owned by the component cache");
 diff --git a/src/cli/serve/openai_chat.cpp b/src/cli/serve/openai_chat.cpp
 index da84b6c..5696748 100644
 --- a/src/cli/serve/openai_chat.cpp
@@ -207,8 +582,38 @@ index da84b6c..5696748 100644
                err["error"] = std::move(detail);
                stream_log->error_event_sent = writer(Sse(err));
                (void)writer("data: [DONE]\n\n");
+diff --git a/src/cli/serve/text_generation_scheduler.cpp b/src/cli/serve/text_generation_scheduler.cpp
+index 2b9266d..c26b242 100644
+--- a/src/cli/serve/text_generation_scheduler.cpp
++++ b/src/cli/serve/text_generation_scheduler.cpp
+@@ -2511,6 +2511,25 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
+   if (prompt.empty()) {
+     throw std::invalid_argument("text scheduler prompt must not be empty");
+   }
++  // FACTHHORIUM: a reply the client sent back tokenized another way is read
++  // as the model generated it, so the prompt continues the live frontier
++  // that holds it (FACTHHORIUM_REALIGN_REPLY). Before the context check:
++  // the prompt's length may change.
++  if (metadata.cache_prompt && !metadata.warmup) {
++    if (auto realigned = impl_->runner_pool->RealignReply(
++            prompt, metadata.prompt_context.get())) {
++      const auto old_size = prompt.size();
++      const auto end = realigned->diverged_at + realigned->replaced_tokens;
++      prompt = std::move(realigned->prompt);
++      // The stable prefix (the prompt before its generation header) lies
++      // after the reply; it moves with the tokens behind it.
++      auto& stable = metadata.cache_prefix_tokens;
++      if (stable >= end)
++        stable = prompt.size() - (old_size - stable);
++      else if (stable > realigned->diverged_at)
++        stable = 0;
++    }
++  }
+   const auto context = impl_->runner_pool->runner().Descriptor().max_context;
+   if (prompt.size() >= context) {
+     throw std::length_error("prompt has " + std::to_string(prompt.size()) +
 diff --git a/src/cli/serve/text_model_runner.cpp b/src/cli/serve/text_model_runner.cpp
-index 11640e1..f5a78cb 100644
+index 11640e1..277dcf8 100644
 --- a/src/cli/serve/text_model_runner.cpp
 +++ b/src/cli/serve/text_model_runner.cpp
 @@ -329,11 +329,24 @@ std::size_t HostSnapshotBudgetBytes() {
@@ -251,6 +656,73 @@ index 11640e1..f5a78cb 100644
  }
  
  namespace {
+@@ -3363,4 +3375,17 @@ std::size_t TextRunnerPool::CachedPrefixTokens(
+                                           context->cache_prefixes);
+ }
+ 
++std::optional<TextReplyRealignment> TextRunnerPool::RealignReply(
++    std::span<const TextRunnerToken> prompt,
++    const TextPromptContext* context) const {
++  if (!impl_->component_cache || !FacthhoriumRealignReply())
++    return std::nullopt;
++  auto realigned = impl_->component_cache->RealignReply(prompt, context);
++  if (!realigned)
++    return std::nullopt;
++  return TextReplyRealignment{std::move(realigned->prompt),
++                              realigned->diverged_at,
++                              realigned->replaced_tokens};
++}
++
+ }  // namespace superroc::server
+diff --git a/src/cli/serve/text_model_runner.hpp b/src/cli/serve/text_model_runner.hpp
+index 45afbb2..6b3b597 100644
+--- a/src/cli/serve/text_model_runner.hpp
++++ b/src/cli/serve/text_model_runner.hpp
+@@ -489,6 +489,15 @@ public:
+   [[nodiscard]] virtual bool UnconstrainedNativeTools() const { return false; }
+   [[nodiscard]] virtual std::string Decode(
+       std::span<const TextRunnerToken> tokens) const = 0;
++  /// FACTHHORIUM: the bytes `token` spells when it is ordinary text, so a
++  /// reply sent back tokenized another way can be matched to the tokens the
++  /// model generated (ComponentTextCache::RealignReply). nullopt for control
++  /// tokens, which only ever match themselves, and by default: a runner that
++  /// does not say keeps every prompt as tokenized.
++  [[nodiscard]] virtual std::optional<std::string> TextTokenBytes(
++      TextRunnerToken) const {
++    return std::nullopt;
++  }
+ 
+   [[nodiscard]] virtual std::unique_ptr<TextRunnerState> CreateState()
+       const = 0;
+@@ -714,6 +723,14 @@ void SetSharedReasoningCloseMessage(std::string text);
+ /// Empty when the variable is unset or empty (the ban is off).
+ [[nodiscard]] std::vector<std::string> SharedReasoningWordBanWords();
+ 
++/// FACTHHORIUM: a prompt rewritten to continue the live frontier whose
++/// reply it re-spells (TextRunnerPool::RealignReply).
++struct TextReplyRealignment {
++  std::vector<TextRunnerToken> prompt;
++  std::size_t diverged_at{};      ///< first prompt token that differed
++  std::size_t replaced_tokens{};  ///< prompt tokens from there, now replaced
++};
++
+ /// Bounded pool of opaque runner states with exact-prefix continuation reuse.
+ class TextRunnerPool {
+ public:
+@@ -860,6 +877,13 @@ public:
+   [[nodiscard]] std::size_t CachedPrefixTokens(
+       std::span<const TextRunnerToken> prompt,
+       const TextPromptContext* context) const;
++  /// FACTHHORIUM_REALIGN_REPLY=1 with the component cache: the prompt with
++  /// a reply the client sent back tokenized another way replaced by the
++  /// tokens the model generated, so it continues their live frontier
++  /// (ComponentTextCache::RealignReply). nullopt otherwise.
++  [[nodiscard]] std::optional<TextReplyRealignment> RealignReply(
++      std::span<const TextRunnerToken> prompt,
++      const TextPromptContext* context) const;
+   /// A disk job is still writing a prefix of prompt much deeper than any
+   /// restorable checkpoint; admission may wait for it instead of prefilling.
+   [[nodiscard]] std::optional<TextPendingPublication> PendingPublication(
 diff --git a/src/core/gguf_reader.hpp b/src/core/gguf_reader.hpp
 index 506f7d4..469e8de 100644
 --- a/src/core/gguf_reader.hpp
@@ -3549,6 +4021,267 @@ index 0000000..2e5cc0b
 +}
 +
 +}  // namespace superroc::models::qwen38_flash_next
+diff --git a/src/models/qwen38_flash_next/ngram.cpp b/src/models/qwen38_flash_next/ngram.cpp
+index 127c5f4..836a660 100644
+--- a/src/models/qwen38_flash_next/ngram.cpp
++++ b/src/models/qwen38_flash_next/ngram.cpp
+@@ -146,6 +146,9 @@ NgramTable::~NgramTable() {
+   if (resident_map_ != nullptr) {
+     ::munmap(resident_map_, resident_map_bytes_);
+   }
++  if (trace_ != nullptr) {
++    std::fclose(trace_);
++  }
+ }
+ 
+ bool NgramTable::LoadResident(std::string* error_msg) {
+@@ -248,9 +251,56 @@ std::unique_ptr<NgramTable> NgramTable::Open(
+   t->type_ = type;
+   t->row_dim_ = row_dim;
+   t->row_bytes_ = row_dim / block * block_bytes;
+-  t->cache_count_ = std::bit_floor(kCacheBytes / t->row_bytes_);
+-  t->cache_entries_ = std::make_unique<CacheEntry[]>(t->cache_count_);
+-  t->cache_rows_.resize(t->cache_count_ * t->row_bytes_);
++  {
++    // FACTHHORIUM_NGRAM_CACHE_MIB / _WAYS (see ngram.hpp). Unset: upstream's
++    // direct-mapped cache, a power-of-two slot count within 128 MiB of rows.
++    const auto env_number = [](const char* name, unsigned long low,
++                               unsigned long high) -> unsigned long {
++      const char* v = std::getenv(name);
++      if (v == nullptr || v[0] == '\0')
++        return 0;
++      char* end = nullptr;
++      const unsigned long n = std::strtoul(v, &end, 10);
++      if (end == v || *end != '\0' || n < low || n > high) {
++        std::fprintf(stderr, "%s=%s ignored: expected %lu-%lu\n", name, v, low,
++                     high);
++        return 0;
++      }
++      return n;
++    };
++    const auto mib = env_number("FACTHHORIUM_NGRAM_CACHE_MIB", 1, 16384);
++    const auto ways = env_number("FACTHHORIUM_NGRAM_CACHE_WAYS", 1, kMaxWays);
++    t->cache_ways_ = ways != 0 ? ways : 1;
++    if (mib == 0 && t->cache_ways_ == 1) {
++      t->cache_sets_ = std::bit_floor(kCacheBytes / t->row_bytes_);
++    } else {
++      const std::size_t budget =
++          (mib != 0 ? mib : kCacheBytes >> 20) * std::size_t{1024 * 1024};
++      // Row bytes, tag and rank per way; the set's flag is a rounding error.
++      const std::size_t per_set =
++          t->cache_ways_ * (t->row_bytes_ + sizeof(std::uint32_t) + 1);
++      t->cache_sets_ = std::max<std::size_t>(1, budget / per_set);
++      t->cache_pow2_ = std::has_single_bit(t->cache_sets_);
++      std::fprintf(stderr,
++                   "FACTHHORIUM_NGRAM_CACHE %zu MiB: %zu sets x %zu ways = "
++                   "%zu rows of %zu bytes\n",
++                   budget >> 20, t->cache_sets_, t->cache_ways_,
++                   t->cache_sets_ * t->cache_ways_, t->row_bytes_);
++    }
++    const std::size_t slots = t->cache_sets_ * t->cache_ways_;
++    t->cache_busy_ = std::make_unique<std::atomic_flag[]>(t->cache_sets_);
++    t->cache_tags_.assign(slots, kNoRow);
++    t->cache_ranks_.resize(slots);
++    for (std::size_t i = 0; i < slots; ++i)
++      t->cache_ranks_[i] = static_cast<std::uint8_t>(i % t->cache_ways_);
++    t->cache_rows_.resize(slots * t->row_bytes_);
++    if (const char* trace = std::getenv("FACTHHORIUM_NGRAM_TRACE");
++        trace != nullptr && trace[0] != '\0') {
++      t->trace_ = std::fopen(trace, "ab");
++      std::fprintf(stderr, "FACTHHORIUM_NGRAM_TRACE %s%s\n", trace,
++                   t->trace_ != nullptr ? "" : " (cannot open: off)");
++    }
++  }
+   t->rows_ = rows;
+   t->base_offset_ = file_offset;
+   // Direct I/O bypasses the page cache; the mapping used for the rest of the
+@@ -300,22 +350,75 @@ bool NgramTable::ReadCached(std::uint32_t row, float* dst) {
+     DecodeRow(resident_ + static_cast<std::size_t>(row) * row_bytes_, dst);
+     return true;
+   }
+-  if (cache_count_ == 0) {
++  if (cache_sets_ == 0) {
+     return false;
+   }
+-  const std::size_t slot = (row * 2654435761U) & (cache_count_ - 1);
+-  CacheEntry& entry = cache_entries_[slot];
+-  if (entry.busy.test_and_set(std::memory_order_acquire)) {
++  const std::size_t set = CacheSet(row);
++  if (cache_busy_[set].test_and_set(std::memory_order_acquire)) {
+     return false;
+   }
+-  const bool hit = entry.valid && entry.row == row;
+-  if (hit) {
+-    DecodeRow(cache_rows_.data() + slot * row_bytes_, dst);
++  const std::size_t base = set * cache_ways_;
++  bool hit = false;
++  for (std::size_t way = 0; way < cache_ways_; ++way) {
++    if (cache_tags_[base + way] == row) {
++      DecodeRow(cache_rows_.data() + (base + way) * row_bytes_, dst);
++      CacheTouch(set, way);
++      hit = true;
++      break;
++    }
+   }
+-  entry.busy.clear(std::memory_order_release);
++  cache_busy_[set].clear(std::memory_order_release);
+   return hit;
+ }
+ 
++std::size_t NgramTable::CacheSet(std::uint32_t row) const noexcept {
++  // Upstream's multiplicative slot hash; a set count that is not a power of
++  // two maps the 32-bit product onto it by multiply-shift.
++  const std::uint32_t h = row * 2654435761U;
++  return cache_pow2_ ? h & (cache_sets_ - 1)
++                     : static_cast<std::size_t>(
++                           (std::uint64_t{h} * cache_sets_) >> 32);
++}
++
++void NgramTable::CacheTouch(std::size_t set, std::size_t way) noexcept {
++  if (cache_ways_ == 1)
++    return;
++  std::uint8_t* ranks = cache_ranks_.data() + set * cache_ways_;
++  const std::uint8_t rank = ranks[way];
++  for (std::size_t w = 0; w < cache_ways_; ++w)
++    if (ranks[w] < rank)
++      ++ranks[w];
++  ranks[way] = 0;
++}
++
++void NgramTable::CacheInsert(std::uint32_t row, const std::uint8_t* bytes) {
++  if (cache_sets_ == 0)
++    return;
++  const std::size_t set = CacheSet(row);
++  // A busy set is skipped; readers never wait for another row's I/O.
++  if (cache_busy_[set].test_and_set(std::memory_order_acquire))
++    return;
++  const std::size_t base = set * cache_ways_;
++  std::size_t victim = 0;
++  if (cache_ways_ > 1) {
++    const std::uint8_t* ranks = cache_ranks_.data() + base;
++    for (std::size_t way = 0; way < cache_ways_; ++way) {
++      if (cache_tags_[base + way] == row) {  // another reader stored it
++        cache_busy_[set].clear(std::memory_order_release);
++        return;
++      }
++      if (ranks[way] > ranks[victim])
++        victim = way;
++    }
++  }
++  // Cache only a complete row, still in its original quantized format.
++  std::memcpy(cache_rows_.data() + (base + victim) * row_bytes_, bytes,
++              row_bytes_);
++  cache_tags_[base + victim] = row;
++  CacheTouch(set, victim);
++  cache_busy_[set].clear(std::memory_order_release);
++}
++
+ bool NgramTable::ReadOne(std::uint32_t row, float* dst,
+                          std::vector<std::uint8_t>& buf, NgramCounters* owner) {
+   if (row >= rows_) {
+@@ -344,11 +447,6 @@ bool NgramTable::ReadOne(std::uint32_t row, float* dst,
+   // The aligned window may run past the end of the file: only the row's own
+   // bytes have to arrive.
+   const std::size_t needed = (offset - begin) + row_bytes_;
+-  const std::size_t slot =
+-      cache_count_ != 0 ? (row * 2654435761U) & (cache_count_ - 1) : 0;
+-  CacheEntry* entry = cache_count_ != 0 ? &cache_entries_[slot] : nullptr;
+-  std::uint8_t* cached =
+-      entry != nullptr ? cache_rows_.data() + slot * row_bytes_ : nullptr;
+   std::size_t got = 0;
+   while (got < needed) {
+     const ssize_t n = ::pread(fd_, base + got, length - got, begin + got);
+@@ -362,15 +460,7 @@ bool NgramTable::ReadOne(std::uint32_t row, float* dst,
+   }
+   if (owner != nullptr)
+     owner->disk_reads_.fetch_add(1, std::memory_order_relaxed);
+-  // Cache only a complete row, still in its original quantized format.
+-  // A busy slot is skipped; readers never wait for another row's I/O.
+-  if (entry != nullptr &&
+-      !entry->busy.test_and_set(std::memory_order_acquire)) {
+-    std::memcpy(cached, base + (offset - begin), row_bytes_);
+-    entry->row = row;
+-    entry->valid = true;
+-    entry->busy.clear(std::memory_order_release);
+-  }
++  CacheInsert(row, base + (offset - begin));
+   DecodeRow(base + (offset - begin), dst);
+   return true;
+ }
+@@ -483,6 +573,13 @@ bool NgramTable::StartRead(std::span<const std::uint32_t> rows,
+         counters->dedup_rows_.fetch_add(1, std::memory_order_relaxed);
+     }
+   }
++  if (trace_ != nullptr) {
++    const auto count = static_cast<std::uint32_t>(jobs_.size());
++    std::fwrite(&count, sizeof(count), 1, trace_);
++    for (const Job& job : jobs_)
++      std::fwrite(&job.row, sizeof(job.row), 1, trace_);
++    std::fflush(trace_);
++  }
+   if (jobs_.size() >= kBatchJobs) {
+     std::sort(jobs_.begin(), jobs_.end(),
+               [](const Job& a, const Job& b) { return a.row < b.row; });
+diff --git a/src/models/qwen38_flash_next/ngram.hpp b/src/models/qwen38_flash_next/ngram.hpp
+index 5858e9e..0160067 100644
+--- a/src/models/qwen38_flash_next/ngram.hpp
++++ b/src/models/qwen38_flash_next/ngram.hpp
+@@ -6,6 +6,7 @@
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
+ #include <memory>
+ #include <mutex>
+ #include <span>
+@@ -115,6 +116,9 @@ public:
+   /// Reads the whole table into host memory with large direct reads (no
+   /// page cache). Only valid while no gather is outstanding.
+   [[nodiscard]] bool MakeResident(std::string* error_msg);
++  /// FACTHHORIUM: the row cache's sets and rows per set (ngram.hpp, below).
++  [[nodiscard]] std::size_t CacheSets() const noexcept { return cache_sets_; }
++  [[nodiscard]] std::size_t CacheWays() const noexcept { return cache_ways_; }
+   [[nodiscard]] std::uint64_t TableBytes() const noexcept {
+     return rows_ * row_bytes_;
+   }
+@@ -141,14 +145,29 @@ private:
+                NgramCounters* owner);
+   void Worker();
+ 
+-  struct CacheEntry {
+-    std::atomic_flag busy = ATOMIC_FLAG_INIT;
+-    std::uint32_t row{0};
+-    bool valid{false};
+-  };
+-  std::unique_ptr<CacheEntry[]> cache_entries_;
+-  std::vector<std::uint8_t> cache_rows_;
+-  std::size_t cache_count_{0};
++  // FACTHHORIUM: the row cache is `cache_sets_` sets of `cache_ways_` rows.
++  // One way per set (the default) is upstream's direct-mapped cache, where a
++  // missed row always replaces the row in its slot. FACTHHORIUM_NGRAM_CACHE_WAYS
++  // 2-16 keeps that many rows per set and replaces the least recently used
++  // one, so a run of rare n-grams no longer pushes out the common rows that
++  // share their slot. FACTHHORIUM_NGRAM_CACHE_MIB sizes it (tags included);
++  // unset keeps upstream's 128 MiB budget and power-of-two slot count.
++  // A busy set is skipped, as upstream skips a busy slot: readers never wait.
++  static constexpr std::uint32_t kNoRow = 0xFFFFFFFFU;
++  static constexpr std::size_t kMaxWays = 16;
++  [[nodiscard]] std::size_t CacheSet(std::uint32_t row) const noexcept;
++  void CacheTouch(std::size_t set, std::size_t way) noexcept;
++  void CacheInsert(std::uint32_t row, const std::uint8_t* bytes);
++  std::unique_ptr<std::atomic_flag[]> cache_busy_;
++  std::vector<std::uint32_t> cache_tags_;  // [set][way], kNoRow when empty
++  std::vector<std::uint8_t> cache_ranks_;  // [set][way], 0 = most recent
++  std::vector<std::uint8_t> cache_rows_;   // [set][way] row bytes
++  std::size_t cache_sets_{0};
++  std::size_t cache_ways_{1};
++  bool cache_pow2_{true};
++  // FACTHHORIUM_NGRAM_TRACE=path: every gather's deduplicated rows, appended
++  // as a u32 count and the u32 row ids (cache studies; off by default).
++  std::FILE* trace_{nullptr};
+ 
+   int fd_{-1};
+   bool direct_{false};
 diff --git a/src/models/qwen38_flash_next/weights.cpp b/src/models/qwen38_flash_next/weights.cpp
 index be53f2d..599dc07 100644
 --- a/src/models/qwen38_flash_next/weights.cpp
@@ -3641,6 +4374,281 @@ index be53f2d..599dc07 100644
                            GgmlType::kQ4_0_ROCMFP4,
                            GgmlType::kQ4_0_ROCMFP4_FAST};
  
+diff --git a/tests/cache/fake_adapter.cpp b/tests/cache/fake_adapter.cpp
+index 5faf356..9f3378d 100644
+--- a/tests/cache/fake_adapter.cpp
++++ b/tests/cache/fake_adapter.cpp
+@@ -503,6 +503,9 @@ bool FakeAdapter::Validate(Slot& slot,
+     state.restoring = false;
+   return complete;
+ }
++std::size_t FakeAdapter::StorageBytes(const Slot& slot) const {
++  return storage_bytes_per_row_ * AsSlot(slot).target.size();
++}
+ bool FakeAdapter::Invalidate(Slot& slot) noexcept {
+   invalidations_.fetch_add(1, std::memory_order_relaxed);
+   auto& state = AsSlot(slot);
+diff --git a/tests/cache/fake_adapter.hpp b/tests/cache/fake_adapter.hpp
+index b14e1e6..1825c54 100644
+--- a/tests/cache/fake_adapter.hpp
++++ b/tests/cache/fake_adapter.hpp
+@@ -80,6 +80,12 @@ public:
+   [[nodiscard]] bool Validate(Slot&,
+                               std::span<const ComponentPosition>) override;
+   [[nodiscard]] bool Invalidate(Slot&) noexcept override;
++  // FACTHHORIUM: shared execution storage (a KV pool), `bytes` per target row
++  // a slot holds. Zero, the default, reports none, as upstream adapters do.
++  void SetStorageBytesPerRow(std::size_t bytes) noexcept {
++    storage_bytes_per_row_ = bytes;
++  }
++  [[nodiscard]] std::size_t StorageBytes(const Slot&) const override;
+ 
+   // Execution fixture: target and draft advance independently. Recurrent state
+   // is a token hash chain. Continued execution detects mismatched checkpoint
+@@ -104,6 +110,7 @@ private:
+   bool fail_transfer_{false};
+   std::atomic<std::size_t> invalidations_{};
+   Rows prefill_pass_rows_{2048};
++  std::size_t storage_bytes_per_row_{0};
+ };
+ 
+ }  // namespace superroc::cache::testing
+diff --git a/tests/cli/component_text_cache_test.cpp b/tests/cli/component_text_cache_test.cpp
+index 45b95e8..c193ad8 100644
+--- a/tests/cli/component_text_cache_test.cpp
++++ b/tests/cli/component_text_cache_test.cpp
+@@ -8,8 +8,11 @@
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
++#include <map>
+ #include <numeric>
++#include <optional>
+ #include <semaphore>
++#include <string>
+ #include <thread>
+ 
+ #include "src/cli/serve/text_model_runner.hpp"
+@@ -67,6 +70,16 @@ public:
+   std::string Decode(std::span<const TextRunnerToken>) const override {
+     return "";
+   }
++  // FACTHHORIUM: reply realignment's token text; tokens without an entry are
++  // control tokens, as with the default runner.
++  std::map<TextRunnerToken, std::string> text;
++  std::optional<std::string> TextTokenBytes(
++      TextRunnerToken token) const override {
++    const auto found = text.find(token);
++    if (found == text.end())
++      return std::nullopt;
++    return found->second;
++  }
+   std::unique_ptr<TextRunnerState> CreateState() const override {
+     throw std::logic_error("legacy state must never be constructed");
+   }
+@@ -683,6 +696,191 @@ void ColdSideRequestsKeepPreservedDeepFrontier() {
+          !resumed->restored_snapshot_bytes() &&
+          "short side requests evicted a preserved deep live frontier");
+ }
++// FACTHHORIUM (KV pool): one turn of a chat. The request continues what it
++// can, appends the rest of its prompt and a reply, and leaves both live.
++// Returns its slot; `cached` gets the live tokens it continued.
++cache::Slot* PoolTurn(ComponentTextCache& cache, Runner& runner,
++                      const std::vector<TextRunnerToken>& prompt,
++                      const std::vector<TextRunnerToken>& reply,
++                      std::size_t* cached = nullptr) {
++  auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
++  auto& state = dynamic_cast<State&>(lease->state());
++  if (cached)
++    *cached = lease->cache_hit() && !lease->restored_snapshot_bytes()
++                  ? lease->cached_tokens()
++                  : 0;
++  const auto tail = std::span(prompt).subspan(lease->cached_tokens());
++  runner.adapter->Append(state.slot, tail, tail);
++  runner.adapter->Append(state.slot, reply, reply);
++  auto live = prompt;
++  live.insert(live.end(), reply.begin(), reply.end());
++  (void)lease->Commit({}, {}, live);
++  return &state.slot;
++}
++void ColdRequestTakesItsOwnStaleFrontier() {
++  // FACTHHORIUM (KV pool, 2026-12-08): the client sent the last reply back
++  // tokenized another way (the model sampled a split of `<Carried` that the
++  // tokenizer does not make), so the request continues no live frontier. It
++  // lands in the slot of its own stale frontier, which frees that slot's
++  // pool rows at once. The other chat's frontier and the empty slot stay, so
++  // the other chat's next turn reads no prompt again.
++  auto runner = std::make_shared<Runner>();
++  ComponentTextCache cache(runner, 3, 1 << 22, {});
++  runner->adapter->SetStorageBytesPerRow(16);
++  std::vector<TextRunnerToken> chat(24);
++  std::iota(chat.begin(), chat.end(), 10);
++  std::vector<TextRunnerToken> reply(8);
++  std::iota(reply.begin(), reply.end(), 100);
++  auto* own = PoolTurn(cache, *runner, chat, reply);
++  std::vector<TextRunnerToken> other(16);
++  std::iota(other.begin(), other.end(), 500);
++  const std::vector<TextRunnerToken> other_reply{600, 601, 602, 603};
++  auto* kept = PoolTurn(cache, *runner, other, other_reply);
++  assert(own != kept);
++  // The next turn: the reply as the client sends it back, then a tool result.
++  auto next = chat;
++  next.insert(next.end(), {100, 101, 102, 900, 901, 104, 105, 106, 107});
++  next.insert(next.end(), {7, 7, 7});
++  {
++    auto lease = cache.Acquire(next, {}, {}, true, 0, true);
++    assert(!lease->cache_hit());
++    auto& state = dynamic_cast<State&>(lease->state());
++    assert(&state.slot == own &&
++           "a chat's stale frontier stayed while it took the empty slot");
++    assert(runner->adapter->StorageBytes(state.slot) == 0);
++    runner->adapter->Append(state.slot, next, next);
++    (void)lease->Commit({}, {}, next);
++  }
++  // The other chat continues its live frontier, in its own slot.
++  auto other_next = other;
++  other_next.insert(other_next.end(), other_reply.begin(), other_reply.end());
++  other_next.push_back(9);
++  std::size_t cached = 0;
++  assert(PoolTurn(cache, *runner, other_next, {610}, &cached) == kept);
++  assert(cached == other.size() + other_reply.size());
++}
++void ColdRequestKeepsOtherChatsFrontiers() {
++  // FACTHHORIUM (KV pool): a request that leaves a frontier before its reply
++  // is another chat (a shared system prompt) or a branch made before the
++  // reply, which may still continue: it takes the empty slot, as upstream.
++  // Without pool storage the re-split reply takes the empty slot too.
++  for (const auto row_bytes : {std::size_t{16}, std::size_t{0}}) {
++    auto runner = std::make_shared<Runner>();
++    ComponentTextCache cache(runner, 3, 1 << 22, {});
++    runner->adapter->SetStorageBytesPerRow(row_bytes);
++    // The history, then the generation prompt the reply follows ({1, 2}).
++    std::vector<TextRunnerToken> chat(22);
++    std::iota(chat.begin(), chat.end(), 10);
++    chat.insert(chat.end(), {1, 2});
++    const std::vector<TextRunnerToken> reply{100, 101, 102, 103};
++    auto* first = PoolTurn(cache, *runner, chat, reply);
++    // The same history with a user turn where the generation prompt was.
++    std::vector<TextRunnerToken> branch(chat.begin(), chat.end() - 2);
++    branch.insert(branch.end(), {3, 50, 51, 1, 2});
++    auto* second = PoolTurn(cache, *runner, branch, {200});
++    assert(second != first &&
++           "a branch made before the reply took that frontier's slot");
++    auto resplit = chat;
++    resplit.insert(resplit.end(), {100, 900, 901, 103, 7});
++    auto* third = PoolTurn(cache, *runner, resplit, {300});
++    assert((third == first) == (row_bytes != 0));
++    assert(third != second);
++    auto branch_next = branch;
++    branch_next.insert(branch_next.end(), {200, 9});
++    std::size_t cached = 0;
++    assert(PoolTurn(cache, *runner, branch_next, {210}, &cached) == second);
++    assert(cached == branch.size() + 1);
++  }
++}
++void RealignedPromptTokensWalk() {
++  // FACTHHORIUM: the byte walk behind reply realignment. 20 and 21 are
++  // control tokens (no text).
++  const std::map<ContinuationToken, std::string> vocab{
++      {1, "<"},  {2, "Car"},       {3, "ried"},     {4, "<Car"},
++      {5, "Carried"}, {6, " re"},  {7, "style"},    {8, " restyle"},
++      {9, "a"},  {10, "b"},        {30, "x"},       {31, "rying"}};
++  const auto bytes = [&](ContinuationToken t) -> std::optional<std::string> {
++    const auto found = vocab.find(t);
++    if (found == vocab.end())
++      return std::nullopt;
++    return found->second;
++  };
++  using Tokens = std::vector<ContinuationToken>;
++  const auto walk = [&](const Tokens& frontier, const Tokens& prompt) {
++    return RealignedPromptTokens(frontier, prompt, bytes);
++  };
++  // `<` `Carried` as sampled, `<Car` `ried` as re-tokenized.
++  assert(walk({1, 5, 20}, {4, 3, 20, 9}) == std::optional<std::size_t>{3});
++  // One token the model made, two the tokenizer made.
++  assert(walk({8, 9}, {6, 7, 9, 10}) == std::optional<std::size_t>{3});
++  // Two re-splits with agreeing tokens between them.
++  assert(walk({1, 5, 9, 9, 8}, {4, 3, 9, 9, 6, 7, 10}) ==
++         std::optional<std::size_t>{6});
++  // Nothing to realign: an empty frontier, or one the prompt continues.
++  assert(walk({}, {9}) == std::optional<std::size_t>{0});
++  assert(walk({9, 20}, {9, 20, 10}) == std::optional<std::size_t>{2});
++  // The frontier ends inside a prompt token: no boundary to continue from.
++  assert(!walk({1}, {4, 3}));
++  // Different text.
++  assert(!walk({1, 5}, {4, 31}));
++  assert(!walk({1, 5}, {4, 30}));
++  // A control token only matches itself, at an aligned point.
++  assert(!walk({1, 5}, {4, 20}));
++  assert(!walk({20}, {21}));
++  // The prompt ends before the frontier does.
++  assert(!walk({1, 5, 9}, {4, 3}));
++}
++void RealignReplyContinuesTheFrontier() {
++  // FACTHHORIUM (2026-12-08): the model sampled `<` `Carried` and the client
++  // sent the reply back as text, which the tokenizer splits `<Car` `ried`.
++  // Realigned, the prompt reads the reply as the model generated it and
++  // continues its live frontier instead of reading everything again.
++  auto runner = std::make_shared<Runner>();
++  runner->text = {{40, "fn"},  {41, "<"},    {42, "Carried"}, {43, ">"},
++                  {44, "<Car"}, {45, "ried"}, {46, "rying"}};
++  ComponentTextCache cache(runner, 3, 1 << 22, {});
++  std::vector<TextRunnerToken> chat(24);
++  std::iota(chat.begin(), chat.end(), 10);
++  const std::vector<TextRunnerToken> reply{40, 41, 42, 43};
++  auto* slot = PoolTurn(cache, *runner, chat, reply);
++  const auto turn = [&](std::vector<TextRunnerToken> sent) {
++    auto prompt = chat;
++    prompt.insert(prompt.end(), sent.begin(), sent.end());
++    prompt.insert(prompt.end(), {7, 8});  // the tool result
++    return prompt;
++  };
++  const auto next = turn({40, 44, 45, 43});
++  const auto realigned = cache.RealignReply(next, nullptr);
++  assert(realigned && "a re-split reply was not realigned");
++  assert(realigned->prompt == turn(reply));
++  assert(realigned->diverged_at == chat.size() + 1);
++  assert(realigned->replaced_tokens == 3);
++  assert(realigned->frontier_tokens == chat.size() + reply.size());
++  std::size_t cached = 0;
++  assert(PoolTurn(cache, *runner, realigned->prompt, {50}, &cached) == slot);
++  assert(cached == chat.size() + reply.size());
++  // The new frontier: the realigned prompt and its reply. A prompt that
++  // continues it as it is needs nothing.
++  auto after = realigned->prompt;
++  after.insert(after.end(), {50, 9});
++  assert(!cache.RealignReply(after, nullptr));
++  // Text that differs, a runner that gives no token text, and image inputs
++  // (placed by token position) keep the prompt as it is.
++  auto changed = after;
++  changed[chat.size() + 2] = 46;  // `rying` for `Carried`
++  assert(!cache.RealignReply(changed, nullptr));
++  auto resplit = after;
++  resplit.erase(resplit.begin() + static_cast<std::ptrdiff_t>(chat.size()) + 1,
++                resplit.begin() + static_cast<std::ptrdiff_t>(chat.size()) + 3);
++  resplit.insert(resplit.begin() + static_cast<std::ptrdiff_t>(chat.size()) + 1,
++                 {44, 45});
++  assert(cache.RealignReply(resplit, nullptr));
++  auto image = std::make_shared<TextPromptContext>();
++  image->cache_identity = {1, 2, 3};
++  assert(!cache.RealignReply(resplit, image.get()));
++  runner->text.clear();
++  assert(!cache.RealignReply(resplit, nullptr));
++}
+ void ReuseAndBranches() {
+   auto runner = std::make_shared<Runner>();
+   TextRunnerPool pool(runner, 2);
+@@ -1621,6 +1819,10 @@ int main() {
+   ColdAssignmentPrefersPreservedSlot();
+   ColdAssignmentKeepsLiveFrontiers();
+   ColdSideRequestsKeepPreservedDeepFrontier();
++  ColdRequestTakesItsOwnStaleFrontier();
++  ColdRequestKeepsOtherChatsFrontiers();
++  RealignedPromptTokensWalk();
++  RealignReplyContinuesTheFrontier();
+   ReuseAndBranches();
+   EditBoundariesSurviveActualBackingPressure();
+   ReusedConversationOutlivesOneUseRequests();
 diff --git a/tests/models/qwen38_flash_next/gpu_probe.cpp b/tests/models/qwen38_flash_next/gpu_probe.cpp
 index 8941df7..6dcf616 100644
 --- a/tests/models/qwen38_flash_next/gpu_probe.cpp
@@ -4071,3 +5079,94 @@ index c73cc17..be537b5 100644
        superroc_kq_routed_supported(12, 32, 2048, 512) != 0 ||
        superroc_kq_routed_supported(12, 64, 2000, 512) != 0) {
      std::fprintf(stderr, "supported() accepts a shape it does not serve\n");
+diff --git a/tests/models/qwen38_flash_next/ngram_test.cpp b/tests/models/qwen38_flash_next/ngram_test.cpp
+index 3475b8b..46980c1 100644
+--- a/tests/models/qwen38_flash_next/ngram_test.cpp
++++ b/tests/models/qwen38_flash_next/ngram_test.cpp
+@@ -538,6 +538,78 @@ void TestCounters() {
+   }
+   std::filesystem::remove(path);
+ }
++
++// FACTHHORIUM_NGRAM_CACHE_MIB/_WAYS: an 8-way set keeps its 8 most recently
++// used rows; a ninth row evicts the least recently used one. Rows served from
++// the cache decode exactly like rows read from disk.
++void TestSetAssociativeCache() {
++  const std::filesystem::path path =
++      std::filesystem::temp_directory_path() / "qwen38_ngram_ways.bin";
++  const std::uint32_t dim = 4;
++  const std::uint64_t rows = 1u << 20;
++  {
++    std::ofstream out(path, std::ios::binary);
++    std::vector<std::uint16_t> data(rows * dim);
++    for (std::uint64_t r = 0; r < rows; ++r)
++      for (std::uint32_t d = 0; d < dim; ++d) {
++        // the row id in 5-bit pieces: small integers are exact in BF16
++        const float v = static_cast<float>((r >> (5 * d)) & 31);
++        std::uint32_t bits;
++        std::memcpy(&bits, &v, 4);
++        data[r * dim + d] = static_cast<std::uint16_t>(bits >> 16);
++      }
++    out.write(reinterpret_cast<const char*>(data.data()),
++              static_cast<std::streamsize>(data.size() * 2));
++  }
++  ::setenv("FACTHHORIUM_NGRAM_CACHE_MIB", "1", 1);
++  ::setenv("FACTHHORIUM_NGRAM_CACHE_WAYS", "8", 1);
++  std::string error;
++  auto table =
++      OpenTable(path, 0, rows, dim, superroc::core::GgmlType::kBF16, &error);
++  ::unsetenv("FACTHHORIUM_NGRAM_CACHE_MIB");
++  ::unsetenv("FACTHHORIUM_NGRAM_CACHE_WAYS");
++  Check(table != nullptr, error.c_str());
++  if (!table)
++    return;
++  Check(table->CacheWays() == 8, "8 ways");
++  // 1 MiB / (8 x (8 row bytes + 5)) sets: not a power of two.
++  Check(table->CacheSets() == (1u << 20) / 104, "set count from the budget");
++  const auto sets = table->CacheSets();
++  const auto set_of = [&](std::uint32_t row) {
++    return static_cast<std::size_t>(
++        (std::uint64_t{row * 2654435761U} * sets) >> 32);
++  };
++  std::vector<std::uint32_t> same;
++  for (std::uint32_t r = 1; same.size() < 9; ++r)
++    if (set_of(r) == set_of(0))
++      same.push_back(r);
++  q::NgramCounters counters;
++  const auto read = [&](std::uint32_t row) {
++    std::vector<float> out(dim);
++    const std::uint32_t id[1] = {row};
++    const std::array owner{q::NgramGatherOwner{1, &counters}};
++    const auto before = counters.Load();
++    Check(table->StartRead(id, out, owner) && table->WaitRead(),
++          "single-row gather");
++    for (std::uint32_t d = 0; d < dim; ++d)
++      Check(out[d] == static_cast<float>((row >> (5 * d)) & 31),
++            "row decodes exactly");
++    return counters.Load().cache_hits > before.cache_hits;
++  };
++  bool cold = false;
++  for (std::size_t i = 0; i < 8; ++i)
++    cold = read(same[i]) || cold;
++  Check(!cold, "first reads miss");
++  bool all = true;
++  for (std::size_t i = 0; i < 8; ++i)
++    all = read(same[i]) && all;
++  Check(all, "a set holds 8 rows");
++  Check(read(same[0]), "touch the oldest: now most recent");
++  Check(!read(same[8]), "a ninth row misses");
++  Check(read(same[0]), "the touched row survives");
++  Check(!read(same[1]), "the least recently used row was evicted");
++  std::filesystem::remove(path);
++}
+ }  // namespace
+ 
+ // A ROCm-FP4 build stores the PLE table as ROCmFP4 (18-byte blocks) or its
+@@ -602,6 +674,7 @@ int main() {
+   TestFp4Rows(superroc::core::GgmlType::kQ4_0_ROCMFP4_FAST, 17, "fp4fast");
+   TestDistantRows();
+   TestCounters();
++  TestSetAssociativeCache();
+   if (failures != 0) {
+     std::fprintf(stderr, "%d failures\n", failures);
+     return 1;

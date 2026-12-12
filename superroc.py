@@ -206,6 +206,11 @@ def engine_command(settings, model_id, port, environ):
         # (verification/v0.6.1-preview.md). Rows stay in their quantized form.
         "FACTHHORIUM_NGRAM_CACHE_MIB": "200",
         "FACTHHORIUM_NGRAM_CACHE_WAYS": "8",
+        # v0.6.1 (2026-12-12): Super ROC's MTP draft cutoff. The second draft token is proposed only when the head is
+        # at least 70% sure of it; rejected drafts cost a verify row each. Drafts only, so the sampled output keeps
+        # its distribution. +2.0% and +3.3% decode on short prompts, equal after a 94K-token prompt
+        # (verification/v0.6.1-preview.md). Single-chat decode only: two chats decoding at once ignore it.
+        "LFN_MTP_P_MIN": "0.7",
     }
     if settings["weights"] == "gsq-iq3xxs":
         # GSQ's routed experts (i-quants, Q4_K-Q6_K) read prompts on the F16 matrix-core kernel (the patch's

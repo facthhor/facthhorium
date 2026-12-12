@@ -181,7 +181,8 @@ def settings_checks():
                 "SUPERROC_RECIPE=family", "FACTHHORIUM_MTP_SAMPLED_LIVE=1", "FACTHHORIUM_IQ_F16=1",
                 "SUPERROC_FN_KQ_DENSE=0", "SUPERROC_FN_KQ_EXPERTS=0", "LFN_PREFILL_CHUNK=4096")), True)
             check("command: v0.6.1 switches (reply realignment, 200 MiB 8-way n-gram row cache)", all(f in command for f in (
-                "FACTHHORIUM_REALIGN_REPLY=1", "FACTHHORIUM_NGRAM_CACHE_MIB=200", "FACTHHORIUM_NGRAM_CACHE_WAYS=8")), True)
+                "FACTHHORIUM_REALIGN_REPLY=1", "FACTHHORIUM_NGRAM_CACHE_MIB=200", "FACTHHORIUM_NGRAM_CACHE_WAYS=8",
+                "LFN_MTP_P_MIN=0.7")), True)
             check("command: mounts real paths, not the symlinks", f"{real}/mtp-Qwen4-35B-A3B-Q8_0-1207.gguf:" in text, True)
             paths = superroc.files(superroc.read_settings(base))
             check("command: both shards in /models",

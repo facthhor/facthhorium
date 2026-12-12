@@ -1307,7 +1307,7 @@ index 15fd254..0db5c69 100644
        }
      }
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
-index 6e2267f..824f2e3 100644
+index 6e2267f..7571c0a 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
 @@ -129,6 +129,42 @@ bool KqDense() {
@@ -1387,7 +1387,7 @@ index 6e2267f..824f2e3 100644
  
  bool IsFp4(GgmlType t) {
    return t == GgmlType::kQ4_0_ROCMFP4 || t == GgmlType::kQ4_0_ROCMFP4_FAST;
-@@ -523,6 +579,73 @@ void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
+@@ -523,7 +579,133 @@ void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
  
  }  // namespace
  
@@ -1459,9 +1459,169 @@ index 6e2267f..824f2e3 100644
 +}  // namespace
 +
  namespace {
++// FACTHHORIUM (12-12, memory audit): FACTHHORIUM_MEM_TRACE=1 prints one
++// FACTHHORIUM_MEM line whenever the KV pool or the snapshot pool changes, at
++// most every 500 ms, so a long agent run shows where device memory goes.
++// FACTHHORIUM_SNAPSHOT_TRIM=1 hands a freed snapshot block's pages back to
++// the system at once (hipMemPoolTrimTo) instead of leaving them reserved by
++// the snapshot pool, which on this UMA APU is system RAM nobody can use.
++bool EnvOn(const char* name) {
++  const char* v = std::getenv(name);
++  return v != nullptr && v[0] != '\0' && v[0] != '0';
++}
++bool MemTraceOn() {
++  static const bool on = EnvOn("FACTHHORIUM_MEM_TRACE");
++  return on;
++}
++bool SnapshotTrimOn() {
++  static const bool on = EnvOn("FACTHHORIUM_SNAPSHOT_TRIM");
++  return on;
++}
++struct MemTotals {
++  std::atomic<std::uint64_t> kv_used{0};
++  std::atomic<std::uint64_t> kv_budget{0};
++  std::atomic<std::uint64_t> snap_live{0};     ///< bytes held by live snapshot blocks
++  std::atomic<std::uint64_t> snap_spare{0};    ///< bytes parked as spares
++  std::atomic<std::uint64_t> snap_reserved{0}; ///< snapshot pool reserved (last query)
++  std::atomic<std::uint64_t> snap_commits{0};
++  std::atomic<std::uint64_t> snap_frees{0};
++  std::atomic<std::int64_t> last_ms{0};
++};
++MemTotals& Totals() {
++  static MemTotals totals;
++  return totals;
++}
++void MemReport(const char* where, bool force = false) noexcept {
++  if (!MemTraceOn())
++    return;
++  auto& t = Totals();
++  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
++                       std::chrono::steady_clock::now().time_since_epoch())
++                       .count();
++  auto last = t.last_ms.load();
++  if (!force && now - last < 500)
++    return;
++  if (!t.last_ms.compare_exchange_strong(last, now) && !force)
++    return;
++  std::size_t free_bytes = 0, total_bytes = 0;
++  (void)hipMemGetInfo(&free_bytes, &total_bytes);
++  constexpr std::uint64_t M = 1ULL << 20;
++  std::fprintf(stderr,
++               "FACTHHORIUM_MEM where=%s kv_pool_mib=%llu/%llu snap_live_mib=%llu "
++               "snap_spare_mib=%llu snap_reserved_mib=%llu commits=%llu frees=%llu "
++               "dev_free_mib=%zu\n",
++               where, (unsigned long long)(t.kv_used.load() / M),
++               (unsigned long long)(t.kv_budget.load() / M),
++               (unsigned long long)(t.snap_live.load() / M),
++               (unsigned long long)(t.snap_spare.load() / M),
++               (unsigned long long)(t.snap_reserved.load() / M),
++               (unsigned long long)t.snap_commits.load(),
++               (unsigned long long)t.snap_frees.load(), free_bytes / M);
++}
  constexpr std::uint64_t kSnapshotReuseBytes = 8ULL << 20;
  // Device memory kept free beyond the executor's own lazy scratch, for the
-@@ -1036,6 +1159,17 @@ Session::~Session() {
+ // runtime and driver. Snapshot storage never grows into it.
+@@ -583,6 +765,7 @@ public:
+     if (spare_bytes_ != bytes) {
+       for (void* spare : spares_)
+         (void)hipFree(spare);
++      Totals().snap_spare -= spares_.size() * spare_bytes_;
+       spares_.clear();
+       spare_bytes_ = bytes;
+     }
+@@ -590,6 +773,8 @@ public:
+       return Own(Commit(bytes), bytes);
+     void* data = spares_.back();
+     spares_.pop_back();
++    Totals().snap_spare -= bytes;
++    Totals().snap_live += bytes;
+     return Own(data, bytes);
+   }
+   /// Bytes the spare blocks may hold, for scratch accounting.
+@@ -605,7 +790,38 @@ public:
+     std::size_t total = 0;
+     if (hipMemGetInfo(&free, &total) != hipSuccess)
+       return false;
+-    return free >= bytes && free - bytes >= reserve_;
++    if (free < bytes || free - bytes < reserve_)
++      return false;
++    // FACTHHORIUM (2026-12-12): on the gfx1151 APU the device heap is system
++    // RAM, and hipMemGetInfo answers from the GTT limit (28 GiB on a 32 GB
++    // box), not from what the host can still give: with the KV pool full and
++    // a desktop running, it reported ~3 GiB free while MemAvailable was 150 MiB
++    // and the kernel OOM killer fired. A snapshot is only frozen on the device
++    // when the host keeps FACTHHORIUM_SNAPSHOT_HOST_RESERVE_MIB (default 1536)
++    // available after it; otherwise it takes the host-payload path, as when
++    // the device is short.
++    const std::uint64_t host = HostAvailable();
++    return host == 0 || (host >= bytes && host - bytes >= HostReserve());
++  }
++  static std::uint64_t HostAvailable() {
++    std::FILE* f = std::fopen("/proc/meminfo", "r");
++    if (f == nullptr)
++      return 0;
++    char line[256];
++    unsigned long long kib = 0;
++    while (std::fgets(line, sizeof line, f) != nullptr)
++      if (std::sscanf(line, "MemAvailable: %llu kB", &kib) == 1)
++        break;
++    std::fclose(f);
++    return std::uint64_t{kib} << 10;
++  }
++  static std::uint64_t HostReserve() {
++    static const std::uint64_t reserve = [] {
++      const char* env = std::getenv("FACTHHORIUM_SNAPSHOT_HOST_RESERVE_MIB");
++      const long mib = env != nullptr ? std::strtol(env, nullptr, 10) : 1536;
++      return static_cast<std::uint64_t>(mib >= 0 ? mib : 1536) << 20;
++    }();
++    return reserve;
+   }
+   /// A transfer on a stream of its own, reused across transfers: creating a
+   /// stream can stall for milliseconds, and a shared stream would make a
+@@ -647,6 +863,10 @@ private:
+       (void)hipStreamSynchronize(stream_);
+       CheckStatus(ready, "snapshot allocation ready");
+     }
++    Totals().snap_live += bytes;
++    ++Totals().snap_commits;
++    NoteReserved();
++    MemReport("snapshot_commit");
+     return data;
+   }
+   std::shared_ptr<void> Own(void* data, std::uint64_t bytes) {
+@@ -656,8 +876,10 @@ private:
+   }
+   void Release(void* pointer, std::uint64_t bytes) {
+     std::lock_guard lock(mutex_);
++    Totals().snap_live -= bytes;
+     if (bytes == spare_bytes_ && spares_.size() < kSpareBlocks) {
+       spares_.push_back(pointer);
++      Totals().snap_spare += bytes;
+       return;
+     }
+     // In ROCm, hipFree recognizes pool allocations and bypasses SyncAllStreams.
+@@ -666,6 +888,20 @@ private:
+     // Keep physical memory bounded by retained checkpoints and the spares,
+     // including when their source session has already been destroyed.
+     (void)hipStreamSynchronize(stream_);
++    ++Totals().snap_frees;
++    // FACTHHORIUM: the pool keeps freed pages reserved unless told otherwise.
++    if (SnapshotTrimOn())
++      (void)hipMemPoolTrimTo(pool_, 0);
++    NoteReserved();
++    MemReport("snapshot_free");
++  }
++  void NoteReserved() noexcept {
++    std::uint64_t reserved = 0;
++    if (hipMemPoolGetAttribute(pool_, hipMemPoolAttrReservedMemCurrent,
++                               &reserved) == hipSuccess)
++      Totals().snap_reserved = reserved;
++    else
++      (void)hipGetLastError();
+   }
+   std::uint64_t reserve_;
+   std::mutex mutex_;
+@@ -1036,6 +1272,17 @@ Session::~Session() {
    for (void* p : allocations_) {
      (void)hipFree(p);
    }
@@ -1479,7 +1639,7 @@ index 6e2267f..824f2e3 100644
  }
  
  void Session::RestoreVisionLayout(const qwen::vision::RopeLayout& layout,
-@@ -1625,6 +1759,33 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
+@@ -1625,6 +1872,33 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
    if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
      return nullptr;
    }
@@ -1513,7 +1673,7 @@ index 6e2267f..824f2e3 100644
    if (!Check(hipEventCreateWithFlags(&e->counts_ready_, hipEventDisableTiming),
               "expert counts event", error_msg)) {
      return nullptr;
-@@ -2052,6 +2213,32 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -2052,6 +2326,32 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
    s->attention_.resize(c.num_layers);
    auto& a = s->allocations_;
    const std::size_t kv_row = c.AttentionKvDim();
@@ -1546,7 +1706,7 @@ index 6e2267f..824f2e3 100644
    const std::size_t conv_elems =
        static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
    const std::size_t state_elems = static_cast<std::size_t>(c.ssm_num_v_heads) *
-@@ -2064,20 +2251,13 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -2064,20 +2364,13 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
        l.state = Alloc<float>(a, state_elems, error_msg, &s->allocated_bytes_);
      } else {
        auto& at = s->attention_[il];
@@ -1571,7 +1731,7 @@ index 6e2267f..824f2e3 100644
      }
    }
    if (c.ple_layer >= 0) {
-@@ -2090,18 +2270,12 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -2090,18 +2383,12 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
      s->mtp_.target_hidden = Alloc<float>(
          a, static_cast<std::size_t>(options_.max_speculative) * c.HcDim(),
          error_msg, &s->allocated_bytes_);
@@ -1593,7 +1753,7 @@ index 6e2267f..824f2e3 100644
      s->mtp_.h = Alloc<float>(a, c.HcDim(), error_msg, &s->allocated_bytes_);
      if (!model_->draft_output().empty()) {
        s->mtp_.draft_rows = Alloc<std::uint8_t>(
-@@ -2116,6 +2290,21 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -2116,6 +2403,21 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
        return nullptr;
      }
    }
@@ -1615,7 +1775,7 @@ index 6e2267f..824f2e3 100644
    // The zero fills above run on the null stream; nothing may read the new
    // buffers until they have landed.
    if (!Check(hipDeviceSynchronize(), "session init", error_msg)) {
-@@ -2258,8 +2447,15 @@ std::size_t Executor::SessionBytes(
+@@ -2258,8 +2560,15 @@ std::size_t Executor::SessionBytes(
        std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
    const std::size_t ple =
        c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
@@ -1632,7 +1792,7 @@ index 6e2267f..824f2e3 100644
    const std::size_t index =
        std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
            c.indexer_head_dim * sizeof(float) +
-@@ -2288,6 +2484,150 @@ std::size_t Executor::SessionBytes(
+@@ -2288,6 +2597,157 @@ std::size_t Executor::SessionBytes(
                : 0);
  }
  
@@ -1728,6 +1888,11 @@ index 6e2267f..824f2e3 100644
 +    }
 +  }
 +  session.pool_rows_ = static_cast<std::uint32_t>(target);
++  if (need != 0) {
++    Totals().kv_used = pool.used * KvPool::kPiece;
++    Totals().kv_budget = pool.budget * KvPool::kPiece;
++    MemReport("kv_grow");
++  }
 +  return true;
 +}
 +
@@ -1757,6 +1922,8 @@ index 6e2267f..824f2e3 100644
 +    freed += UnmapPoolRegion(region);
 +  const std::lock_guard lock(session.pool_->mutex);
 +  session.pool_->used -= freed;
++  Totals().kv_used = session.pool_->used * KvPool::kPiece;
++  MemReport("kv_release", true);
 +}
 +
 +void Executor::SetKvReclaim(std::function<bool(std::size_t)> reclaim) const {
@@ -1783,7 +1950,7 @@ index 6e2267f..824f2e3 100644
  std::size_t Executor::DeferredScratchBytes() const {
    const auto& c = config();
    std::size_t bytes = batch_logits_ == nullptr
-@@ -2435,7 +2775,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
+@@ -2435,7 +2895,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
      }
      return true;
    }
@@ -1792,7 +1959,7 @@ index 6e2267f..824f2e3 100644
        w.experts == 1 && w.cols == q.k && q.n > 0 && q.n <= kVecBatch &&
        w.cols % 256 == 0) {
      if (qfn_mmq_kquant_dense_vec_preq(static_cast<int>(w.type), w.data, q.data,
-@@ -2790,8 +3130,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
+@@ -2790,8 +3250,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
    }
    // Qwen4 Q4_K_M dense Q4_K/Q5_K projections: the vendored mmvq kernel on
    // narrow batches, mmq tiles on wide ones.
@@ -1802,7 +1969,7 @@ index 6e2267f..824f2e3 100644
      if (n_tokens == 0) {
        return true;
      }
-@@ -3492,6 +3831,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
+@@ -3492,6 +3951,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
        case GgmlType::kQ6_K:  // Qwen4 Q4_K_M down experts
          rc = qfn_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
@@ -1813,7 +1980,7 @@ index 6e2267f..824f2e3 100644
        case GgmlType::kQ5_1:
          rc = qfn_mmq_q5_1_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
-@@ -3499,6 +3842,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
+@@ -3499,6 +3962,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
          rc = qfn_mmq_q8_0_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
        default:
@@ -1824,7 +1991,7 @@ index 6e2267f..824f2e3 100644
          break;
      }
    }
-@@ -3515,9 +3862,17 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
+@@ -3515,9 +3982,17 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                              std::string* error_msg) const {
    const bool same_shape = a.type == b.type && a.rows == b.rows &&
                            a.cols == b.cols && a.experts == b.experts;
@@ -1843,7 +2010,7 @@ index 6e2267f..824f2e3 100644
      // The shared expert quantized the same rows (or their producer did).
      const void* ready = ReadyQ8(x, n_tokens, a.cols);
      if ((ready != nullptr
-@@ -4283,6 +4638,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
+@@ -4283,6 +4758,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
          !projections_ready && n_tokens >= kWidePrefillRows &&
          n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
          !FnInt4Applies(l.attn_qkv, n_tokens) && l.attn_qkv.rows == 13312 &&
@@ -1851,7 +2018,7 @@ index 6e2267f..824f2e3 100644
          l.attn_qkv.cols == 2560 && c.num_heads == 24 && c.num_kv_heads == 2 &&
          c.head_dim == 256 && c.rotary_dim == 64;
      if (fused_projection) {
-@@ -4662,6 +5018,134 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
+@@ -4662,6 +5138,134 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
  }
  
  bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
@@ -1986,7 +2153,7 @@ index 6e2267f..824f2e3 100644
    const Config& c = config();
    // FP4 (100/101) needs no superblock multiple, just k % 64. The test
    // mirrors the MoeExperts fp4_f16 computation (fp4_all plus row gates).
-@@ -4905,6 +5389,11 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+@@ -4905,6 +5509,11 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
      // Large batches pair the gate/up projections and apply SwiGLU without
      // materializing the gate. Smaller buckets favor separate projections.
      auto* up_half = reinterpret_cast<__half*>(s_.up_e);
@@ -1998,7 +2165,7 @@ index 6e2267f..824f2e3 100644
      WeightType gate_type = WeightType::kQ4_K;
      if (l.ffn_gate_exps.type == GgmlType::kQ5_K) {
        gate_type = WeightType::kQ5_K;
-@@ -4914,7 +5403,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+@@ -4914,7 +5523,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
        gate_type = WeightType::kQ4_0_ROCMFP4_FAST;
      }
      const bool gated_ok =
@@ -2008,7 +2175,7 @@ index 6e2267f..824f2e3 100644
              ? RoutedMappedGatedF16Gemm(
                    l.ffn_gate_exps.data, l.ffn_up_exps.data, gate_type, x_half,
                    s_.routed_tiles + routed_pair_offset_, routed_pair_blocks_,
-@@ -4939,7 +5429,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+@@ -4939,7 +5549,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                               routed_tile_rows_, s_.routed_bounds, s_.rows_token,
                               s_.rows_slot, s_.gate_e, nullptr, up_half,
                               c.expert_ff, c.hidden_size, stream_,
@@ -2017,7 +2184,7 @@ index 6e2267f..824f2e3 100644
      if (!gated_ok) {
        AssignError(error_msg, "routed F16 gate/up GEMM failed");
        return false;
-@@ -4959,7 +5449,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+@@ -4959,7 +5569,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
      const bool wide_down = routed_64_tiles_ != 0;
      // The down projection's rows are F16 too: the epilogue reads half the
      // bytes of the largest routed intermediate.
@@ -2028,7 +2195,7 @@ index 6e2267f..824f2e3 100644
        // Stock K-quant down experts (SUPERROC_FN_KQ_EXPERTS): the same tile
        // map and rows as the F16 route below.
        static bool said = false;
-@@ -5034,6 +5526,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+@@ -5034,6 +5646,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
        AssignError(error_msg, "routed F16 down GEMM failed");
        return false;
      }
@@ -2039,7 +2206,7 @@ index 6e2267f..824f2e3 100644
    } else {
      if (!GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, s_.ids, s_.gate_e,
                        n_tokens, used, error_msg)) {
-@@ -5421,6 +5917,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
+@@ -5421,6 +6037,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
      AssignError(error_msg, "session context is full");
      return false;
    }
@@ -2049,7 +2216,7 @@ index 6e2267f..824f2e3 100644
    for (auto t : tokens) {
      if (t < 0 || static_cast<std::uint32_t>(t) >= c.vocab_size) {
        AssignError(error_msg, "token out of range");
-@@ -5637,7 +6136,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
+@@ -5637,7 +6256,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                 "token upload", error_msg)) {
        return false;
      }
@@ -2058,7 +2225,7 @@ index 6e2267f..824f2e3 100644
                  s_.tokens, s_.res, n, c.hidden_size, c.hc_count, stream_);
      session.vision_input_.Inject(s_.res, start_pos, n, c.hidden_size,
                                   c.hc_count, stream_);
-@@ -5967,7 +6466,11 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
+@@ -5967,7 +6586,11 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
    h.full_attention_interval = c.full_attention_interval;
    h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();
    h.state_elems = c.ssm_num_v_heads * c.ssm_head_dim * c.ssm_head_dim;
@@ -2071,7 +2238,7 @@ index 6e2267f..824f2e3 100644
    h.indexer_head_dim = c.indexer_head_dim;
    h.compress_ratio = c.compress_ratio;
    h.hc_dim = c.HcDim();
-@@ -6372,6 +6875,10 @@ bool Executor::RestoreSnapshot(Session& session,
+@@ -6372,6 +6995,10 @@ bool Executor::RestoreSnapshot(Session& session,
    }
    if (layout.images.empty())
      session.ConfigureVision(nullptr, nullptr, stream_);
@@ -2082,7 +2249,7 @@ index 6e2267f..824f2e3 100644
    // The session's queued work targets buffers the copies overwrite.
    if (!Check(hipStreamSynchronize(stream_), "restore drain", error_msg)) {
      return false;
-@@ -6759,6 +7266,8 @@ bool Executor::MtpForward(Session& session,
+@@ -6759,6 +7386,8 @@ bool Executor::MtpForward(Session& session,
      AssignError(error_msg, "MTP context is full");
      return false;
    }
@@ -2091,7 +2258,7 @@ index 6e2267f..824f2e3 100644
    if (session.continuation_hooks_)
      session.continuation_hooks_->BeforeWrite(
          true, pos, pos + n, session.mtp_.blocks,
-@@ -6852,7 +7361,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
+@@ -6852,7 +7481,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
    }
    EmbedTokens(model_->mtp_token_embd().empty() ? model_->token_embd().data
                                                 : model_->mtp_token_embd().data,
@@ -2100,7 +2267,7 @@ index 6e2267f..824f2e3 100644
                              ? model_->token_embd().type
                              : model_->mtp_token_embd().type),
                s_.tokens, s_.mtp_embd, n, c.hidden_size, 1, stream_);
-@@ -7099,6 +7608,31 @@ std::size_t DevBytes(const DeviceTensor& t) {
+@@ -7099,6 +7728,31 @@ std::size_t DevBytes(const DeviceTensor& t) {
      case GgmlType::kQ6_K:
        row = static_cast<std::size_t>(t.cols / 256) * 210;
        break;

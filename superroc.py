@@ -211,7 +211,14 @@ def engine_command(settings, model_id, port, environ):
         # its distribution. +2.0% and +3.3% decode on short prompts, equal after a 94K-token prompt
         # (verification/v0.6.1-preview.md). Single-chat decode only: two chats decoding at once ignore it.
         "LFN_MTP_P_MIN": "0.7",
+        # 2026-12-12 memory audit: one FACTHHORIUM_MEM line whenever the KV pool or the snapshot pool changes (at most
+        # every 500 ms), to find what grows past the full pool's size in long agent runs.
+        "FACTHHORIUM_MEM_TRACE": "1",
     }
+    # Switches passed through from the launcher's environment while they are measured.
+    for name in ("FACTHHORIUM_SNAPSHOT_TRIM", "FACTHHORIUM_MEM_TRACE"):
+        if environ.get(name, "").strip():
+            engine_env[name] = environ[name].strip()
     if settings["weights"] == "gsq-iq3xxs":
         # GSQ's routed experts (i-quants, Q4_K-Q6_K) read prompts on the F16 matrix-core kernel (the patch's
         # FACTHHORIUM_IQ_F16): +9% prefill at 32K, +13% at 98K. Per token it tracks the experts computed exactly in

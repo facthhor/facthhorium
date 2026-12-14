@@ -1,4 +1,4 @@
-"""Start the engine (Loom for Inkling 2 Mini, Super ROC for Qwen4) and open the llama-swap upstream port once the
+"""g0lden (named Facthhorium until v0.6.2): start the engine (Loom for Inkling 2 Mini, Super ROC for Qwen4) and open the llama-swap upstream port once the
 model is ready."""
 import asyncio
 import contextlib
@@ -18,6 +18,12 @@ import socket
 import sys
 import tempfile
 import time
+
+# g0lden is this engine's name since v0.6.2 (it was Facthhorium). Its settings keep their FACTHHORIUM_
+# names; a G0LDEN_ setting is read as the FACTHHORIUM_ one it names, and an explicit FACTHHORIUM_ wins.
+for _key, _value in list(os.environ.items()):
+    if _key.startswith("G0LDEN_"):
+        os.environ.setdefault("FACTHHORIUM_" + _key[len("G0LDEN_"):], _value)
 
 ROOT = Path(__file__).resolve().parent
 MODEL_CARD = ROOT / "facthhorium.json"
@@ -1264,7 +1270,7 @@ async def serve_superroc(port):
         async with server:
             code = await asyncio.shield(asyncio.ensure_future(process.wait()))
         if code:
-            raise RuntimeError(f"Facthhorium (Super ROC) exited with status {code}; see {SUPERROC_LOG_PATH}")
+            raise RuntimeError(f"g0lden (Super ROC) exited with status {code}; see {SUPERROC_LOG_PATH}")
     finally:
         if process is not None:
             await superroc.stop(process, os.environ)

@@ -1,8 +1,10 @@
-# Facthhorium
+# g0lden
 
-Facthhorium runs Inkling 2 Mini on AMD GPUs with Loom, and Qwen4-35B-A3B with a patched Super ROC. It was tested on the Radeon 8060S (gfx1151).
+g0lden (named Facthhorium until v0.6.2) runs Inkling 2 Mini on AMD GPUs with Loom, and Qwen4-35B-A3B with a patched Super ROC. It was tested on the Radeon 8060S (gfx1151).
 
 This is v0.6.1-preview, a pre-release that matures Qwen4 support; the latest release is v0.5.4. Qwen4-35B-A3B support (`FACTHHORIUM_MODEL=qwen4`) runs on a patched Super ROC in a ROCm container with GSQ-RCO IQ3_XXS weights, a 307,200-token context that parallel chats share, vision and MTP drafting, and it passed the checks in `verification/`, but it has had only days of daily use and the Qwen4 items under [Remaining](#remaining) are open (no conversation kept across a model_yield, MTP depths other than 2 and requests above 318,054 tokens untested). Inkling 2 Mini is the mature path and the default. The notes below go back to v0.4.0, newest first.
+
+v0.6.2 candidate: the engine is now called g0lden and ships inside rati0 (as its `g0lden` submodule). `serve-g0lden.sh` is the new launcher name; `serve-facthhorium.sh`, the `FACTHHORIUM_` settings and the `pi/facthhorium-images.ts` file keep working, and a `G0LDEN_` setting is read as the `FACTHHORIUM_` one it names. The Qwen4 launcher can now keep conversations on disk across an unload with Super ROC's disk tier (`--cache-disk`, at most 2,048 tokens read again after a restart), but only when the user's locked-memory limit covers the snapshots' pinned RAM (`FACTHHORIUM_CACHE_RAM_GIB`, default 4). The default 8 MiB limit does not, so the launcher logs that the tier is off and why (see [Remaining](#remaining)). Also: an engine memory trace (`FACTHHORIUM_MEM_TRACE`), snapshots that respect real host RAM, and llama-server, Loom and Super ROC logs rotated at 10 MB.
 
 v0.6.1-preview: Long Qwen4 agent chats read their whole conversation again less often, and a chat that must read again mostly reads the n-gram table from memory instead of the SSD. Three changes in the patch (details and runs in `verification/v0.6.1-preview.md`):
 
@@ -270,7 +272,7 @@ Per task DFlash2 is still slower on far-context copying at 8K (-11%) and 16K (-9
 Planned for v0.6 and for a public release:
 
 - Qwen4's shared KV pool: a request refused because the running chats fill the pool could wait for one of them instead of failing; restoring a conversation from host memory into the pool (Super ROC's component cache, off at Facthhorium's 32 MiB cache budget) is untested.
-- Qwen4: keep a conversation across a model_yield (Super ROC's component-cache snapshots need pinned memory, which the container's default 8 MiB memlock limit refuses; a raised limit or a native build would allow rewinds and restores); run without the container once the host's ROCm matches 7.2; MTP depths 1 and 3 with instant or greedy sampling (depth 3 was slower with thinking sampling), the F16 expert route on UD-IQ4_XS, FP16 above 65,536 tokens and requests above 318,054 tokens are untested; a native IQ1_M tile instead of the Q6_K repack (0.3 GB on GSQ IQ3_XXS); the GSQ IQ2_S, Q2_K_XL and IQ3_S builds are untested.
+- Qwen4: keep a conversation across a model_yield. The launcher's disk tier does it once the user's locked-memory limit allows the 4 GiB of snapshots (a root-only `LimitMEMLOCK=infinity` drop-in for `user@.service`, then log in again); with the default 8 MiB the capture fails (`snapshot_capture_error what=std::bad_alloc`) and the tier stays off. Untested with the limit raised; run without the container once the host's ROCm matches 7.2; MTP depths 1 and 3 with instant or greedy sampling (depth 3 was slower with thinking sampling), the F16 expert route on UD-IQ4_XS, FP16 above 65,536 tokens and requests above 318,054 tokens are untested; a native IQ1_M tile instead of the Q6_K repack (0.3 GB on GSQ IQ3_XXS); the GSQ IQ2_S, Q2_K_XL and IQ3_S builds are untested.
 
 - Make the engine ready for public use, possibly under a new name: full customization from one place (presets, drafter choice and depth, context, prefill chunk, LoRA on/off and scale, vision, output limit) with clear defaults and validation, and setup that fetches what a preset needs.
 - LoopCD (loop contrastive decoding with an exact reference): built offline, not yet tested on the GPU.

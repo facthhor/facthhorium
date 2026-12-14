@@ -176,6 +176,25 @@ def settings_checks():
             env = {"FACTHHORIUM_SUPERROC_BIN": str(real / "superroc")}
             command = superroc.engine_command(superroc.read_settings(base), "qwen4-35b-a3b", 9999, env)
             text = " ".join(command)
+            import resource
+            cache_env = dict(env, FACTHHORIUM_CACHE_DISK_DIR=str(Path(tmp) / "cache"))
+            check("disk cache: off under the default 8 MiB locked-memory limit",
+                  superroc.cache_disk(cache_env, 8 * 2**20)[0], None)
+            check("disk cache: on when the limit covers the 4 GiB of snapshots",
+                  superroc.cache_disk(cache_env, resource.RLIM_INFINITY)[0][1:], (16 * 2**30, 4 * 2**30))
+            check("disk cache: FACTHHORIUM_CACHE_DISK=off wins over the limit",
+                  superroc.cache_disk(dict(cache_env, FACTHHORIUM_CACHE_DISK="off"), resource.RLIM_INFINITY)[0], None)
+            real_cache_disk = superroc.cache_disk
+            superroc.cache_disk = lambda environ: real_cache_disk(environ, resource.RLIM_INFINITY)
+            try:
+                on = " ".join(superroc.engine_command(superroc.read_settings(base), "m", 1, cache_env))
+            finally:
+                superroc.cache_disk = real_cache_disk
+            check("command: with the tier on, the cache is mounted read-write with an unlimited memlock and 4 GiB RAM",
+                  all(f in on for f in (f"{Path(tmp) / 'cache'}:/cache:rw", "--ulimit memlock=-1:-1",
+                      "--cache-disk /cache --cache-disk-bytes 17179869184", "--cache-ram-bytes 4294967296")), True)
+            check("command: without it, the 32 MiB RAM cap and no disk", "--cache-disk" not in text
+                  and f"--cache-ram-bytes {superroc.CACHE_RAM_BYTES}" in text, True)
             check("command: Q8 KV switch", "FACTHHORIUM_KV_Q8=1" in command, True)
             check("command: v0.6 switches", all(f in command for f in (
                 "SUPERROC_RECIPE=family", "FACTHHORIUM_MTP_SAMPLED_LIVE=1", "FACTHHORIUM_IQ_F16=1",

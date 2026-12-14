@@ -244,6 +244,22 @@ SUPERROC_LOG_PATH = str(LOG_DIR / "facthhorium-superroc.log")
 
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
+
+def rotate_log(path, max_bytes=10 * 1024 * 1024):
+    """At start, a log over 10 MB moves to .1 (and .1 to .2): at most ~30 MB
+    kept. Every writer appends (the relay reopens per line), so nothing is
+    lost; rati0's reader starts over when the file is shorter than its offset."""
+    with contextlib.suppress(OSError):
+        if os.path.getsize(path) <= max_bytes:
+            return
+        if os.path.exists(path + ".1"):
+            os.replace(path + ".1", path + ".2")
+        os.replace(path, path + ".1")
+
+
+for _log in (LOG_PATH, LOOM_LOG_PATH, SUPERROC_LOG_PATH):
+    rotate_log(_log)
+
 # Per-process bookkeeping: the run's epoch base (for the relative timestamps)
 # and a task counter. Token counts are snapshotted per request, not shared, so
 # concurrent relays and health checks cannot clobber each other's baseline.

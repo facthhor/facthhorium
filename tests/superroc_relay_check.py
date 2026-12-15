@@ -226,6 +226,15 @@ def settings_checks():
             check("vision off: no projector", "--mmproj" in text or "mmproj-" in text, False)
             check("depth 0: MTP off, no head mounted", "--speculative off" in text and "mtp-" not in text, True)
             check("f16: no Q8 switch", "FACTHHORIUM_KV_Q8=1" in lean, False)
+            fp4 = superroc.engine_command(superroc.read_settings(dict(base, FACTHHORIUM_KV="fp4")), "m", 1, env)
+            check("fp4: FP4 switch, no Q8 switch, its tested context",
+                  ("FACTHHORIUM_KV_FP4=1" in fp4, "FACTHHORIUM_KV_Q8=1" in fp4, "--context 491520" in " ".join(fp4)),
+                  (True, False, True))
+            try:
+                superroc.read_settings(dict(base, FACTHHORIUM_WEIGHTS="ud-iq4xs", FACTHHORIUM_KV="fp4"))
+                check("fp4 refused on untested weights", False, True)
+            except SystemExit:
+                check("fp4 refused on untested weights", True, True)
             check("one session: no pool switch", "FACTHHORIUM_KV_SHARED=1" in command, False)
             pooled = superroc.engine_command(superroc.read_settings(dict(base, FACTHHORIUM_SESSIONS="2")), "m", 1, env)
             check("two sessions: pool switch, --sessions 2, the pool as --context",

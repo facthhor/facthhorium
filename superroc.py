@@ -25,14 +25,21 @@ MODEL_ID = "qwen4-35b-a3b"
 # drafts better), shard 2 the per-layer n-gram table, looked up from disk per token (no GPU memory).
 #   gsq-iq3xxs  ISTA-DASLab's GSQ-RCO IQ3_XXS (3.25 bpw, per-layer i-quant experts), the default since
 #               v0.5.2-preview: 2.4 GiB less GPU memory than UD-IQ4_XS at the same context, about the same decode
-#               speed, +1.8% wikitext perplexity. Its shard 2 is Unsloth's IQ4_NL table under the GSQ name (the
-#               same checkpoint tensor; ISTA ships it at BF16, 41 GB, or at Q8_0, 22 GB, which Super ROC does not
-#               read; a Q8_0 test build scored the same wikitext perplexity as the IQ4_NL table, within noise).
+#               speed, +1.8% wikitext perplexity. Every trunk's shard 2 is ISTA's BF16 n-gram table (41 GB,
+#               lossless, since 2026-12-15; until then Unsloth's IQ4_NL copy): same prompt and decode speed, since
+#               Super ROC reads one 4 KiB page per row whatever the format.
+#   gsq-iq3s    ISTA-DASLab's GSQ-RCO IQ3_S (2026-12-15; 16.6 GB, 1.0 GiB more than IQ3_XXS): ISTA's wikitext KLD
+#               0.085 against IQ3_XXS's 0.113; with an FP4 KV cache it scored better wikitext perplexity than
+#               IQ3_XXS with an FP16 cache (6.75 vs 6.78, 2K x 32). Tested with FACTHHORIUM_KV=fp4 only.
 #   ud-iq4xs    Unsloth's UD-IQ4_XS, the v0.5.1-preview weights.
 WEIGHTS = {
     "gsq-iq3xxs": {
         "model": "parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
         "table": "parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+    },
+    "gsq-iq3s": {
+        "model": "parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "table": "parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
     },
     "ud-iq4xs": {
         "model": "parameter/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
@@ -55,15 +62,24 @@ def files(settings):
 
 
 # The model's own window: 1,048,576 tokens, native (default RoPE, no YaRN; qwen4exp.context_length). Memory sets
-# the usable context: the Q8 KV cache takes 12.35 KiB per token (FP16 about twice that).
+# the usable context: the Q8 KV cache takes 12.35 KiB per token, FP4 7.54 KiB (FP16 about twice Q8).
 MAX_CONTEXT = 1048576
 # The default context per weights and KV format, tested on a 32 GB Radeon 8060S machine with vision and MTP
 # depth 2 (2026-12-06): GSQ with Q8 at 327,680 leaves about 4 GiB of system memory available; UD-IQ4_XS with Q8 at
 # 225,280 left 2.0-2.2 GB. FP16 was tested to 65,536 on UD-IQ4_XS (GSQ needs less memory than that).
 # v0.6 (2026-12-08): GSQ's default is 307,200. The 4,096-token prefill chunk (+20% prefill at 32K) takes 0.56 GiB
 # more; 20,480 fewer rows give 0.24 GiB back (net +0.32 GiB against v0.5.4).
+# FP4 KV (2026-12-15, FACTHHORIUM_KV=fp4): NVFP4's E2M1 values with an FP16 scale per 16, the format Qwen4 was
+# trained for (quantization-aware); 41% smaller than Q8. GSQ at 491,520 left 4.8 GiB available after load and
+# 4.5 GiB at the lowest through 4/4 needles at 32K, 131K, 266K and 417K tokens, vision and the tool call; wikitext
+# per token against an FP16 cache: +0.0018 nats at 8K (Q8 -0.0006), both within noise
+# (qwen4-gate/v06/ENGINE-SWEEP-1215.md).
 TESTED_CONTEXT = {
     ("gsq-iq3xxs", "q8"): 307200,
+    ("gsq-iq3xxs", "fp4"): 491520,
+    # IQ3_S's extra 1.0 GiB comes out of the KV: 360,448 FP4 tokens + IQ3_S take what 307,200 Q8 + IQ3_XXS do.
+    # Gated at 425,984 (vision, tool call, 4/4 needles at 32K, 131K and 351K tokens).
+    ("gsq-iq3s", "fp4"): 360448,
     ("gsq-iq3xxs", "f16"): 65536,
     ("ud-iq4xs", "q8"): 225280,
     ("ud-iq4xs", "f16"): 65536,
@@ -121,7 +137,7 @@ def read_settings(environ):
     if environ.get("FACTHHORIUM_LORA", "").strip():
         raise SystemExit("FACTHHORIUM_LORA is for Inkling 2 Mini; the Qwen4 backend takes no adapter")
     if environ.get("FACTHHORIUM_PRESET", "").strip():
-        raise SystemExit("FACTHHORIUM_PRESET picks an Inkling preset; for Qwen4 use FACTHHORIUM_KV (q8 or f16)")
+        raise SystemExit("FACTHHORIUM_PRESET picks an Inkling preset; for Qwen4 use FACTHHORIUM_KV (q8, fp4 or f16)")
 
     def integer(name, default, low, high):
         raw = environ.get(name, "").strip().replace("_", "")
@@ -138,7 +154,10 @@ def read_settings(environ):
         return value
 
     weights = choice("FACTHHORIUM_WEIGHTS", DEFAULT_WEIGHTS, tuple(WEIGHTS))
-    kv = choice("FACTHHORIUM_KV", "q8", ("q8", "f16"))
+    # the KV default is q8, or fp4 for weights tested only with it (gsq-iq3s)
+    kv = choice("FACTHHORIUM_KV", "q8" if (weights, "q8") in TESTED_CONTEXT else "fp4", ("q8", "fp4", "f16"))
+    if (weights, kv) not in TESTED_CONTEXT:
+        raise SystemExit(f"FACTHHORIUM_KV={kv} is not tested with FACTHHORIUM_WEIGHTS={weights}")
     vision = choice("FACTHHORIUM_VISION", "on", ("on", "off"))
     effort = choice("FACTHHORIUM_REASONING", "high", EFFORTS)
     context = integer("FACTHHORIUM_CONTEXT", TESTED_CONTEXT[weights, kv], 2048, MAX_CONTEXT)
@@ -259,7 +278,7 @@ def engine_command(settings, model_id, port, environ):
     for name in ("FACTHHORIUM_SNAPSHOT_TRIM", "FACTHHORIUM_MEM_TRACE"):
         if environ.get(name, "").strip():
             engine_env[name] = environ[name].strip()
-    if settings["weights"] == "gsq-iq3xxs":
+    if settings["weights"].startswith("gsq-"):
         # GSQ's routed experts (i-quants, Q4_K-Q6_K) read prompts on the F16 matrix-core kernel (the patch's
         # FACTHHORIUM_IQ_F16): +9% prefill at 32K, +13% at 98K. Per token it tracks the experts computed exactly in
         # F32 more closely than the Q8_1 tiles do (verification/v0.6.0-preview.md). Decode is unchanged. Untested
@@ -267,6 +286,8 @@ def engine_command(settings, model_id, port, environ):
         engine_env["FACTHHORIUM_IQ_F16"] = "1"
     if settings["kv"] == "q8":
         engine_env["FACTHHORIUM_KV_Q8"] = "1"
+    elif settings["kv"] == "fp4":
+        engine_env["FACTHHORIUM_KV_FP4"] = "1"
     if settings.get("kv_shared") == "on":
         engine_env["FACTHHORIUM_KV_SHARED"] = "1"
     speculative = (["--speculative", "mtp", "--mtp-model", inside["mtp"], "--draft-tokens", str(settings["draft_depth"])]

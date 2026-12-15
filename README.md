@@ -129,15 +129,22 @@ Relay diagnostics and timing records go to `llama-server.log` in the log directo
 
 Drafts come from ggml-org's Q8_0 MTP head, Qwen's December 7 update since v0.6 (about 1% faster than the earlier head with pi's thinking sampling, within the noise of one series); the UD-IQ4_XS file's own MTP block drafted 4-11% slower than the earlier head.
 
-Setup (Linux, podman with access to `/dev/kfd` and `/dev/dri`). Build the engine and its runtime image, which installs `runtime/superroc`, then fetch the model's two shards (the model and its per-layer n-gram table), the MTP head and the BF16 projector (Super ROC reads only the BF16 one). Both trunks read the same n-gram table, Unsloth's IQ4_NL copy of the checkpoint tensor; for GSQ it is saved under the GSQ shard-2 name. ISTA-DASLab ships the table at BF16 (41 GB) or Q8_0 (22 GB, which Super ROC does not read). With a small reader change, the Q8_0 table scored the same wikitext perplexity as the IQ4_NL one, within noise (-0.6% to +0.14%, mixed), so the 11.5 GB table is the one to fetch. Super ROC reads one 4 KiB disk page per table row whatever the format. The table is looked up from disk per token and takes no GPU memory.
+Setup (Linux, podman with access to `/dev/kfd` and `/dev/dri`). Build the engine and its runtime image, which installs `runtime/superroc`, then fetch the model's two shards (the model and its per-layer n-gram table), the MTP head and the BF16 projector (Super ROC reads only the BF16 one). Every trunk reads the same n-gram table, ISTA-DASLab's **BF16** copy of the checkpoint tensor (41 GB, lossless; since 2026-12-15), saved under each trunk's shard-2 name (symlinks are fine). It replaced Unsloth's 11.5 GB IQ4_NL copy: the table is sensitive to quantization in ways wikitext perplexity barely shows (knowledge lookups move first), and BF16 costs only disk. Super ROC reads one 4 KiB disk page per table row whatever the format, so prompt reading and decoding run at the same speed (IQ3_S + FP4, ABBA: prefill 1,340-1,343 against 1,336-1,337 tokens/s at 131K, decode 68.5-69.1 against 68.7-68.9 tokens/s); the 200 MiB row cache holds 803K BF16 rows instead of 2.7M, so reading a long chat again fetches more rows from the SSD. The table is looked up from disk per token and takes no GPU memory.
 
 ```sh
 ./superroc/build.sh
 curl -fL 'https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/97be0ad8caca2bdc547333da095d8551bc8019c2/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf' -o parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-curl -fL 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf' -o parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
+curl -fL 'https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d0645bfce69cab202c1077fad1243e25bed/ngram/Qwen4-35B-A3B-ngram-BF16.gguf' -o parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
 curl -fL 'https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/mtp-Qwen4-35B-A3B-Q8_0.gguf' -o parameter/mtp-Qwen4-35B-A3B-Q8_0-1207.gguf
 curl -fL 'https://huggingface.co/kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF/resolve/3806b2c58a2c692a3a9aa0f5ad8bb52ccea06f84/mmproj-Qwen4-35B-A3B-BF16.gguf' -o parameter/mmproj-Qwen4-35B-A3B-BF16.gguf
 FACTHHORIUM_MODEL=qwen4 ./serve.sh 8080
+```
+
+For `FACTHHORIUM_WEIGHTS=gsq-iq3s`, fetch ISTA's IQ3_S shard 1 and link the table under its name:
+
+```sh
+curl -fL 'https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d0645bfce69cab202c1077fad1243e25bed/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf' -o parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf
+ln -s Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf parameter/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf
 ```
 
 For `FACTHHORIUM_WEIGHTS=ud-iq4xs`, fetch Unsloth's shard 1 as well and keep the table under its own name:
@@ -147,13 +154,13 @@ curl -fL 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937
 ln -s Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf parameter/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
 ```
 
-SHA-256: GSQ shard 1 `187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d` (15.5 GB), UD-IQ4_XS shard 1 `513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c` (20.5 GB), the n-gram table (UD-IQ4_XS shard 2) `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` (11.5 GB), MTP head `26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2` (2.0 GB; v0.5's head, revision d41263c, was `665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4`), projector `1beaf1fe78ba5a6adfbcf3dd58e40997562f015bb1c126253d55fd11f4d186ab` (0.9 GB). The files in `parameter/` may be symlinks: each is mounted into the container by its real path.
+SHA-256: GSQ shard 1 `187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d` (15.5 GB), GSQ IQ3_S shard 1 `4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6` (16.6 GB), UD-IQ4_XS shard 1 `513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c` (20.5 GB), the BF16 n-gram table `7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49` (41.0 GB; the IQ4_NL table used until 2026-12-15 was `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`), MTP head `26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2` (2.0 GB; v0.5's head, revision d41263c, was `665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4`), projector `1beaf1fe78ba5a6adfbcf3dd58e40997562f015bb1c126253d55fd11f4d186ab` (0.9 GB). The files in `parameter/` may be symlinks: each is mounted into the container by its real path.
 
 | Variable | Values | Default |
 |---|---|---|
-| `FACTHHORIUM_WEIGHTS` | `gsq-iq3xxs` or `ud-iq4xs` | `gsq-iq3xxs` |
-| `FACTHHORIUM_KV` | `q8` or `f16` | `q8` |
-| `FACTHHORIUM_CONTEXT` | 2,048 to 1,048,576 (the model's native window) | `q8`: 307,200 (GSQ, about 3.3-3.5 GiB of system memory left on 32 GB with the pool full) or 225,280 (UD-IQ4_XS, about 2 GiB); `f16`: 65,536 |
+| `FACTHHORIUM_WEIGHTS` | `gsq-iq3xxs`, `gsq-iq3s` (GSQ-RCO IQ3_S, 16.6 GB: ISTA's KLD 0.085 vs IQ3_XXS's 0.113; FP4 KV only) or `ud-iq4xs` | `gsq-iq3xxs` |
+| `FACTHHORIUM_KV` | `q8`, `fp4` (GSQ only: NVFP4 values with an FP16 scale per 16, the format Qwen4 was trained for, 41% smaller than Q8) or `f16` | `q8` |
+| `FACTHHORIUM_CONTEXT` | 2,048 to 1,048,576 (the model's native window) | `q8`: 307,200 (GSQ, about 3.3-3.5 GiB of system memory left on 32 GB with the pool full) or 225,280 (UD-IQ4_XS, about 2 GiB); `fp4`: 491,520 on `gsq-iq3xxs` (4.5 GiB left at the lowest, one session), 360,448 on `gsq-iq3s` (the memory of `gsq-iq3xxs` + `q8` at 307,200); `f16`: 65,536 |
 | `FACTHHORIUM_VISION` | `on` or `off`; off never loads the projector | `on` |
 | `FACTHHORIUM_DRAFT_DEPTH` | MTP draft tokens per step, 0 to 3; 0 turns MTP off; 2 is the tested depth | 2 |
 | `FACTHHORIUM_MAX_TOKENS` | output limit for requests that don't set `max_tokens`; Super ROC also cuts every reply to the context left | 32,768, or half a smaller context |

@@ -1307,7 +1307,7 @@ index 15fd254..0db5c69 100644
        }
      }
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
-index 6e2267f..7571c0a 100644
+index 6e2267f..a6df6a8 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
 @@ -129,6 +129,42 @@ bool KqDense() {
@@ -2014,7 +2014,7 @@ index 6e2267f..7571c0a 100644
          !projections_ready && n_tokens >= kWidePrefillRows &&
          n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
          !FnInt4Applies(l.attn_qkv, n_tokens) && l.attn_qkv.rows == 13312 &&
-+        !KvQ8() &&  // FACTHHORIUM: this fused epilogue writes F16 rows
++        !KvQuant() &&  // FACTHHORIUM: this fused epilogue writes F16 rows
          l.attn_qkv.cols == 2560 && c.num_heads == 24 && c.num_kv_heads == 2 &&
          c.head_dim == 256 && c.rotary_dim == 64;
      if (fused_projection) {
@@ -2423,7 +2423,7 @@ index cc85f1b..73e5492 100644
    hipblasHandle_t blas_{nullptr};
    std::unique_ptr<BlasLt> blaslt_;
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp b/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
-index 55b2e5d..f8b34ac 100644
+index 55b2e5d..cea2615 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
 @@ -5,6 +5,8 @@
@@ -2435,7 +2435,7 @@ index 55b2e5d..f8b34ac 100644
  #include <hipcub/block/block_radix_sort.hpp>
  #include <stdexcept>
  #include <type_traits>
-@@ -230,6 +232,67 @@ __device__ __forceinline__ void QuantizeQ8_1Lane(float v, void* y,
+@@ -230,6 +232,166 @@ __device__ __forceinline__ void QuantizeQ8_1Lane(float v, void* y,
    }
  }
  
@@ -2471,14 +2471,113 @@ index 55b2e5d..f8b34ac 100644
 +  }
 +}
 +
++// FACTHHORIUM: FP4 attention KV cache (FACTHHORIUM_KV_FP4=1, see KvFp4()). A
++// cache row of `kv_width` values holds kv_width / 2 bytes of E2M1 codes (two
++// per byte, the even column in the low nibble), then kv_width / 16 half
++// scales, one per 16-value block: 320 bytes for Qwen4's two 256-wide KV heads,
++// a multiple of 16. E2M1 is NVFP4's value grid {0, 0.5, 1, 1.5, 2, 3, 4, 6}
++// with a sign bit; the block scale is FP16 here (NVFP4 uses FP8 E4M3 and a
++// per-tensor FP32 scale).
++__device__ __forceinline__ std::size_t KvFp4Row(std::size_t kv_width) {
++  return (kv_width / 2) + (kv_width / 8);
++}
++
++/// The E2M1 code (sign in bit 3) nearest to x, ties to the even code as in
++/// cvt.rn.satfinite.e2m1; |x| above 6 saturates to 6.
++__device__ __forceinline__ std::uint32_t E2M1Code(float x) {
++  const float a = fabsf(x);
++  const std::uint32_t m = a <= 0.25f   ? 0u
++                          : a < 0.75f  ? 1u
++                          : a <= 1.25f ? 2u
++                          : a < 1.75f  ? 3u
++                          : a <= 2.5f  ? 4u
++                          : a < 3.5f   ? 5u
++                          : a <= 5.0f  ? 6u
++                                       : 7u;
++  return m | ((x < 0.0f && m != 0u) ? 8u : 0u);
++}
++
++/// The value of E2M1 code `c` (sign in bit 3).
++__device__ __forceinline__ float E2M1Value(std::uint32_t c) {
++  const std::uint32_t e = (c >> 1) & 3u, m = c & 1u;
++  const float v = e == 0u ? 0.5f * static_cast<float>(m)
++                          : __uint_as_float(((e + 126u) << 23) | (m << 22));
++  return (c & 8u) != 0u ? -v : v;
++}
++
++/// Quantizes element `col` (col % 32 == lane) of cache row `row` to FP4. All
++/// 32 lanes of an aligned group call this together; each 16-lane half is one
++/// block. The block scale maps the block maximum to 6 or to 4, whichever
++/// gives the smaller squared error (vLLM's "4 over 6" NVFP4 scale search).
++__device__ __forceinline__ void StoreKvFp4Lane(float v, void* cache,
++                                               std::size_t row,
++                                               std::size_t kv_width,
++                                               std::size_t col) {
++  float amax = fabsf(v);
++  amax = fmaxf(amax, XorLane(amax, 8));
++  amax = fmaxf(amax, XorLane(amax, 4));
++  amax = fmaxf(amax, XorLane(amax, 2));
++  amax = fmaxf(amax, XorLane(amax, 1));
++  const __half h6 = __float2half(amax / 6.0f);
++  const __half h4 = __float2half(amax / 4.0f);
++  const float d6 = __half2float(h6), d4 = __half2float(h4);
++  const std::uint32_t c6 = d6 == 0.0f ? 0u : E2M1Code(v / d6);
++  const std::uint32_t c4 = d4 == 0.0f ? 0u : E2M1Code(v / d4);
++  const float r6 = v - (E2M1Value(c6) * d6), r4 = v - (E2M1Value(c4) * d4);
++  float diff = (r4 * r4) - (r6 * r6);
++  diff += XorLane(diff, 8);
++  diff += XorLane(diff, 4);
++  diff += XorLane(diff, 2);
++  diff += XorLane(diff, 1);
++  const bool use4 = diff < 0.0f;
++  const std::uint32_t code = use4 ? c4 : c6;
++  const std::uint32_t pair = XorLane(code, 1);
++  auto* base = static_cast<std::uint8_t*>(cache) + row * KvFp4Row(kv_width);
++  if (col % 2 == 0) {
++    base[col / 2] = static_cast<std::uint8_t>(code | (pair << 4));
++  }
++  if (col % 16 == 0) {
++    reinterpret_cast<__half*>(base + (kv_width / 2))[col / 16] =
++        use4 ? h4 : h6;
++  }
++}
++
++/// Stores element `col` of a quantized row in format kFmt (1 Q8, 2 FP4).
++template<int kFmt>
++__device__ __forceinline__ void StoreKvLane(float v, void* cache,
++                                            std::size_t row,
++                                            std::size_t kv_width,
++                                            std::size_t col) {
++  if constexpr (kFmt == 2) {
++    StoreKvFp4Lane(v, cache, row, kv_width, col);
++  } else {
++    StoreKvQ8Lane(v, cache, row, kv_width, col);
++  }
++}
++
 +/// Eight values of cache row `row` from column `col` (a multiple of 8) as
 +/// eight halves in one uint4, the form every attention reader unpacks.
-+template<bool kQ8>
++template<int kQ8>
 +__device__ __forceinline__ uint4 LoadKv8(const __half* cache, std::size_t row,
 +                                         std::size_t kv_width,
 +                                         std::size_t col) {
-+  if constexpr (!kQ8) {
++  if constexpr (kQ8 == 0) {
 +    return *reinterpret_cast<const uint4*>(cache + (row * kv_width) + col);
++  } else if constexpr (kQ8 == 2) {
++    const auto* base =
++        reinterpret_cast<const std::uint8_t*>(cache) + row * KvFp4Row(kv_width);
++    const std::uint32_t codes =
++        *reinterpret_cast<const std::uint32_t*>(base + (col / 2));
++    const float d = __half2float(
++        reinterpret_cast<const __half*>(base + (kv_width / 2))[col / 16]);
++    const auto value = [&](std::uint32_t k) {
++      return E2M1Value((codes >> (4u * k)) & 0xFu) * d;
++    };
++    const auto pack = [](float a, float b) {
++      return __builtin_bit_cast(std::uint32_t, __floats2half2_rn(a, b));
++    };
++    return make_uint4(pack(value(0), value(1)), pack(value(2), value(3)),
++                      pack(value(4), value(5)), pack(value(6), value(7)));
 +  } else {
 +    const auto* base =
 +        reinterpret_cast<const std::uint8_t*>(cache) + row * KvQ8Row(kv_width);
@@ -2503,7 +2602,7 @@ index 55b2e5d..f8b34ac 100644
  /// superroc_fp4_k_q8_1_quant for element `i` of contiguous rows (row width
  /// a multiple of 32): codes in qs[i], one float scale per 32 in ds[i / 32].
  /// The scale is the block's signed maximum over 127, as in that kernel.
-@@ -322,6 +385,39 @@ __device__ __forceinline__ float RowElement(const void* row, WeightType type,
+@@ -322,6 +484,39 @@ __device__ __forceinline__ float RowElement(const void* row, WeightType type,
                          static_cast<std::size_t>(i / 32) * (fast ? 17 : 18);
        return RocmFp4ElementDev(fast, blk, i % 32);
      }
@@ -2543,7 +2642,7 @@ index 55b2e5d..f8b34ac 100644
    }
    return 0.0f;
  }
-@@ -340,6 +436,10 @@ __device__ __forceinline__ std::size_t RowBytes(WeightType type,
+@@ -340,6 +535,10 @@ __device__ __forceinline__ std::size_t RowBytes(WeightType type,
        return static_cast<std::size_t>(k / 32) * 18;
      case WeightType::kQ4_0_ROCMFP4_FAST:
        return static_cast<std::size_t>(k / 32) * 17;
@@ -2554,16 +2653,16 @@ index 55b2e5d..f8b34ac 100644
    }
    return 0;
  }
-@@ -3048,7 +3148,7 @@ __global__ void UnpackQGateKernel(const float* qg, std::uint32_t qg_stride,
+@@ -3048,7 +3247,7 @@ __global__ void UnpackQGateKernel(const float* qg, std::uint32_t qg_stride,
  // the add, the second left as a rounded multiply with its sign folded in),
  // and spelling it out pins this site to the same rounding instead of
  // leaving the contraction decision to this kernel's surrounding code.
 -template<std::uint32_t kHeadsPerBlock>
-+template<std::uint32_t kHeadsPerBlock, bool kQ8 = false>
++template<std::uint32_t kHeadsPerBlock, int kQ8 = 0>
  __global__ void PrepareAttentionKernel(
      const float* __restrict__ packed, std::uint32_t stride,
      const float* __restrict__ q_gamma, const float* __restrict__ k_gamma,
-@@ -3106,21 +3206,35 @@ __global__ void PrepareAttentionKernel(
+@@ -3106,21 +3305,35 @@ __global__ void PrepareAttentionKernel(
        if (query)
          gate[std::size_t(t) * width + head * d + tid] =
              row[head * 2 * d + d + tid];
@@ -2578,10 +2677,10 @@ index 55b2e5d..f8b34ac 100644
 +      // FACTHHORIUM: the launcher runs Q8 rows only with d == blockDim, so
 +      // every lane holds one value and whole waves quantize together.
 +      if (!query) {
-+        StoreKvQ8Lane(v_in != nullptr
-+                          ? v_in[std::size_t(t) * kv_width + head * d + tid]
-+                          : row[2 * width + kv_width + head * d + tid],
-+                      v_cache, *start_pos + t, kv_width, head * d + tid);
++        StoreKvLane<kQ8>(v_in != nullptr
++                             ? v_in[std::size_t(t) * kv_width + head * d + tid]
++                             : row[2 * width + kv_width + head * d + tid],
++                         v_cache, *start_pos + t, kv_width, head * d + tid);
 +      }
 +    }
    }
@@ -2604,7 +2703,7 @@ index 55b2e5d..f8b34ac 100644
    }
  #pragma unroll
    for (std::uint32_t j = 0; j < kHeadsPerBlock; ++j) {
-@@ -3129,6 +3243,22 @@ __global__ void PrepareAttentionKernel(
+@@ -3129,6 +3342,22 @@ __global__ void PrepareAttentionKernel(
      const std::uint32_t h = first + j;
      const bool query = h < heads;
      const std::uint32_t head = query ? h : h - heads;
@@ -2620,14 +2719,14 @@ index 55b2e5d..f8b34ac 100644
 +        } else {
 +          kval = norm[j][tid];
 +        }
-+        StoreKvQ8Lane(kval, k_cache, *start_pos + t, kv_width, head * d + tid);
++        StoreKvLane<kQ8>(kval, k_cache, *start_pos + t, kv_width, head * d + tid);
 +        continue;
 +      }
 +    }
      if (tid < half) {
        const float a = norm[j][tid], b = norm[j][tid + half];
        const float lo = __fmaf_rn(a, cosine, -__fmul_rn(b, sine)),
-@@ -3175,6 +3305,21 @@ __global__ void RopeKernel(float* x, std::uint32_t heads, std::uint32_t d,
+@@ -3175,6 +3404,36 @@ __global__ void RopeKernel(float* x, std::uint32_t heads, std::uint32_t d,
    }
  }
  
@@ -2646,19 +2745,34 @@ index 55b2e5d..f8b34ac 100644
 +  }
 +}
 +
++// FACTHHORIUM: FP4 rows (row_dim % 32 == 0) quantize whole waves together.
++__global__ void StoreKvFp4Kernel(const float* src, __half* cache,
++                                 std::uint32_t row_dim,
++                                 const std::uint32_t* start_pos) {
++  const std::uint32_t t = blockIdx.x;
++  for (std::uint32_t base = 0; base < row_dim; base += blockDim.x) {
++    if (base + (threadIdx.x & ~31u) >= row_dim) {
++      continue;
++    }
++    const std::uint32_t i = base + threadIdx.x;
++    StoreKvFp4Lane(src[static_cast<std::size_t>(t) * row_dim + i], cache,
++                   *start_pos + t, row_dim, i);
++  }
++}
++
  __global__ void StoreKvKernel(const float* src, __half* cache,
                                std::uint32_t row_dim,
                                const std::uint32_t* start_pos) {
-@@ -4661,7 +4806,7 @@ __global__ void CompactSelectionKernel(
+@@ -4661,7 +4920,7 @@ __global__ void CompactSelectionKernel(
  /// selected blocks are read from the ready-made list instead of being
  /// compacted from the mask. The tiles are the same 64-block tiles dealt to the
  /// splits in the same order, so the output is bitwise identical.
 -template<std::uint32_t kGroup>
-+template<std::uint32_t kGroup, bool kQ8 = false>
++template<std::uint32_t kGroup, int kQ8 = 0>
  __global__ void AttentionKernel(
      const float* q, const __half* k_cache, const __half* v_cache,
      const std::uint32_t* mask, std::uint32_t mask_words, float* out,
-@@ -4716,8 +4861,10 @@ __global__ void AttentionKernel(
+@@ -4716,8 +4975,10 @@ __global__ void AttentionKernel(
    // context row (eight dims per lane); the partials are summed at the end.
    float acc[kGroup][8] = {};
    const std::size_t kv_stride = static_cast<std::size_t>(kv_heads) * d;
@@ -2671,7 +2785,7 @@ index 55b2e5d..f8b34ac 100644
  
    // Rows are read eight contiguous halves per lane, one 16-byte load, so a
    // wave reads a whole 256-wide row at once. A wave issues the rows of
-@@ -4739,8 +4886,7 @@ __global__ void AttentionKernel(
+@@ -4739,8 +5000,7 @@ __global__ void AttentionKernel(
  #pragma unroll
      for (std::uint32_t b = 0; b < kBatch; ++b) {
        const std::uint32_t j = min(keys[base + b], n_kv - 1);
@@ -2681,16 +2795,16 @@ index 55b2e5d..f8b34ac 100644
      }
      return true;
    };
-@@ -5105,7 +5251,7 @@ __global__ void AttentionMergeKernel(const float* partials, float* out,
+@@ -5105,7 +5365,7 @@ __global__ void AttentionMergeKernel(const float* partials, float* out,
  // Launched with 256 threads: the bound lets the compiler use the full
  // register file instead of the 1024-thread default, so the per-pair
  // accumulators stay in registers (no scratch).
 -template<std::uint32_t kRows, std::uint32_t kGroup>
-+template<std::uint32_t kRows, std::uint32_t kGroup, bool kQ8 = false>
++template<std::uint32_t kRows, std::uint32_t kGroup, int kQ8 = 0>
  __launch_bounds__(256) __global__
      void AttentionSharedRowsKernel(const float* q, const __half* k_cache,
                                     const __half* v_cache, float* out,
-@@ -5128,8 +5274,10 @@ __launch_bounds__(256) __global__
+@@ -5128,8 +5388,10 @@ __launch_bounds__(256) __global__
    const std::uint32_t pos = *start_pos;
    const std::uint32_t kvh = h0 / (heads / kv_heads);
    const std::size_t kv_stride = static_cast<std::size_t>(kv_heads) * d;
@@ -2703,7 +2817,7 @@ index 55b2e5d..f8b34ac 100644
    const float scale = rsqrtf(static_cast<float>(d));
    // Batch row r sits at position pos + r, so its causal limit is pos + r + 1.
    // The largest limit bounds the tiles the block walks and the keys it loads.
-@@ -5178,8 +5326,7 @@ __launch_bounds__(256) __global__
+@@ -5178,8 +5440,7 @@ __launch_bounds__(256) __global__
  #pragma unroll
      for (std::uint32_t b = 0; b < kBatch; ++b) {
        const std::uint32_t j = min(tile + base + b, n_kv_max - 1);
@@ -2713,16 +2827,16 @@ index 55b2e5d..f8b34ac 100644
      }
      return true;
    };
-@@ -5917,7 +6064,7 @@ constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
+@@ -5917,7 +6178,7 @@ constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
  #pragma push_macro("__syncthreads")
  #undef __syncthreads
  template<std::uint32_t kGqa, std::uint32_t kQueryRows, std::uint32_t kKeys,
 -         bool kPackHeads, bool kLongUnion = false>
-+         bool kPackHeads, bool kLongUnion = false, bool kQ8 = false>
++         bool kPackHeads, bool kLongUnion = false, int kQ8 = 0>
  __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
      const float* __restrict__ q, const float* __restrict__ gate,
      const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
-@@ -6302,19 +6449,18 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
+@@ -6302,19 +6563,18 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
    static_assert(kKRegs * 256 == kKeys * (kHeadDim / 8), "K stages evenly");
    const std::uint32_t v_key = lane % kKeys;
    const std::uint32_t v_slice = (tid / kKeys) * (kVRegs * 8);
@@ -2748,7 +2862,7 @@ index 55b2e5d..f8b34ac 100644
                      : make_uint4(0u, 0u, 0u, 0u);
      }
    };
-@@ -6326,12 +6472,9 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
+@@ -6326,12 +6586,9 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
        const std::uint32_t key_position = tile_key(tile, idx / (kHeadDim / 8));
        const std::uint32_t d8 = (idx % (kHeadDim / 8)) * 8;
        const bool live = key_position < context_end;
@@ -2764,12 +2878,12 @@ index 55b2e5d..f8b34ac 100644
      }
    };
  
-@@ -11108,20 +11251,25 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
+@@ -11108,20 +11365,27 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
        stride < static_cast<std::size_t>(2) * (heads + kv_heads) * d) {
      return false;
    }
-+  // FACTHHORIUM: Q8 rows need one lane per head value (see the kernel).
-+  if (KvQ8() && d != kThreads)
++  // FACTHHORIUM: Q8 and FP4 rows need one lane per head value (see the kernel).
++  if (KvQuant() && d != kThreads)
 +    return false;
    if (n_tokens == 0)
      return true;
@@ -2786,8 +2900,9 @@ index 55b2e5d..f8b34ac 100644
 -                       k_cache, v_cache, heads, kv_heads, d, rotary_dim,
 -                       start_pos, theta, eps, rope);
 +    const dim3 grid(n_tokens, heads + kv_heads);
-+    KvQ8() ? launch(PrepareAttentionKernel<1, true>, grid)
-+           : launch(PrepareAttentionKernel<1>, grid);
++    KvFormat() == 2 ? launch(PrepareAttentionKernel<1, 2>, grid)
++    : KvFormat() == 1 ? launch(PrepareAttentionKernel<1, 1>, grid)
++                      : launch(PrepareAttentionKernel<1>, grid);
    } else {
 -    hipLaunchKernelGGL((PrepareAttentionKernel<4>),
 -                       dim3(n_tokens, (heads + kv_heads + 3) / 4),
@@ -2795,16 +2910,17 @@ index 55b2e5d..f8b34ac 100644
 -                       k_gamma, q, gate, k_cache, v_cache, heads, kv_heads, d,
 -                       rotary_dim, start_pos, theta, eps, rope);
 +    const dim3 grid(n_tokens, (heads + kv_heads + 3) / 4);
-+    KvQ8() ? launch(PrepareAttentionKernel<4, true>, grid)
-+           : launch(PrepareAttentionKernel<4>, grid);
++    KvFormat() == 2 ? launch(PrepareAttentionKernel<4, 2>, grid)
++    : KvFormat() == 1 ? launch(PrepareAttentionKernel<4, 1>, grid)
++                      : launch(PrepareAttentionKernel<4>, grid);
    }
    return true;
  }
-@@ -11138,13 +11286,18 @@ bool PrepareAttentionSplit(
+@@ -11138,13 +11402,19 @@ bool PrepareAttentionSplit(
        qg_stride < static_cast<std::size_t>(2) * heads * d) {
      return false;
    }
-+  if (KvQ8() && d != kThreads)
++  if (KvQuant() && d != kThreads)
 +    return false;
    if (n_tokens == 0)
      return true;
@@ -2819,15 +2935,21 @@ index 55b2e5d..f8b34ac 100644
 +                       k_gamma, q, gate, k_cache, v_cache, heads, kv_heads, d,
 +                       rotary_dim, start_pos, theta, eps, rope, k_in, v_in);
 +  };
-+  KvQ8() ? launch(PrepareAttentionKernel<1, true>)
-+         : launch(PrepareAttentionKernel<1>);
++  KvFormat() == 2 ? launch(PrepareAttentionKernel<1, 2>)
++    : KvFormat() == 1 ? launch(PrepareAttentionKernel<1, 1>)
++                      : launch(PrepareAttentionKernel<1>);
    return true;
  }
  
-@@ -11159,10 +11312,16 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
+@@ -11159,10 +11429,21 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
  void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
               std::uint32_t row_dim, const std::uint32_t* start_pos,
               hipStream_t stream) {
++  if (KvFp4()) {  // FACTHHORIUM: row_dim is a multiple of 32 (AttentionKvDim)
++    hipLaunchKernelGGL(StoreKvFp4Kernel, dim3(n_tokens), dim3(kThreads), 0,
++                       stream, src, cache, row_dim, start_pos);
++    return;
++  }
 +  if (KvQ8()) {  // FACTHHORIUM: row_dim is a multiple of 32 (AttentionKvDim)
 +    hipLaunchKernelGGL(StoreKvQ8Kernel, dim3(n_tokens), dim3(kThreads), 0,
 +                       stream, src, cache, row_dim, start_pos);
@@ -2841,67 +2963,87 @@ index 55b2e5d..f8b34ac 100644
  void StoreRows(const float* src, float* dst, std::uint32_t n_tokens,
                 std::uint32_t row_dim, const std::uint32_t* start_pos,
                 std::uint32_t capacity, hipStream_t stream) {
-@@ -11357,27 +11516,35 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
+@@ -11357,27 +11638,42 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                           dim3(kThreads), 0, stream, q, k_cache, v_cache, out,
                           partials, start_pos, heads, kv_heads, d);
      };
-+    const bool q8 = KvQ8();
++    const int q8 = KvFormat();
      switch (n_tokens) {
        case 2:
 -        launch_shared(AttentionSharedRowsKernel<2, 4>);
-+        q8 ? launch_shared(AttentionSharedRowsKernel<2, 4, true>)
-+           : launch_shared(AttentionSharedRowsKernel<2, 4>);
++        q8 == 2   ? launch_shared(AttentionSharedRowsKernel<2, 4, 2>)
++        : q8 == 1 ? launch_shared(AttentionSharedRowsKernel<2, 4, 1>)
++                  : launch_shared(AttentionSharedRowsKernel<2, 4>);
          break;
        case 3:
 -        launch_shared(AttentionSharedRowsKernel<3, 2>);
-+        q8 ? launch_shared(AttentionSharedRowsKernel<3, 2, true>)
-+           : launch_shared(AttentionSharedRowsKernel<3, 2>);
++        q8 == 2   ? launch_shared(AttentionSharedRowsKernel<3, 2, 2>)
++        : q8 == 1 ? launch_shared(AttentionSharedRowsKernel<3, 2, 1>)
++                  : launch_shared(AttentionSharedRowsKernel<3, 2>);
          break;
        case 4:
 -        launch_shared(AttentionSharedRowsKernel<4, 2>);
-+        q8 ? launch_shared(AttentionSharedRowsKernel<4, 2, true>)
-+           : launch_shared(AttentionSharedRowsKernel<4, 2>);
++        q8 == 2   ? launch_shared(AttentionSharedRowsKernel<4, 2, 2>)
++        : q8 == 1 ? launch_shared(AttentionSharedRowsKernel<4, 2, 1>)
++                  : launch_shared(AttentionSharedRowsKernel<4, 2>);
          break;
        case 5:
 -        launch_shared(AttentionSharedRowsKernel<5, 1>);
-+        q8 ? launch_shared(AttentionSharedRowsKernel<5, 1, true>)
-+           : launch_shared(AttentionSharedRowsKernel<5, 1>);
++        q8 == 2   ? launch_shared(AttentionSharedRowsKernel<5, 1, 2>)
++        : q8 == 1 ? launch_shared(AttentionSharedRowsKernel<5, 1, 1>)
++                  : launch_shared(AttentionSharedRowsKernel<5, 1>);
          break;
        case 6:
 -        launch_shared(AttentionSharedRowsKernel<6, 1>);
-+        q8 ? launch_shared(AttentionSharedRowsKernel<6, 1, true>)
-+           : launch_shared(AttentionSharedRowsKernel<6, 1>);
++        q8 == 2   ? launch_shared(AttentionSharedRowsKernel<6, 1, 2>)
++        : q8 == 1 ? launch_shared(AttentionSharedRowsKernel<6, 1, 1>)
++                  : launch_shared(AttentionSharedRowsKernel<6, 1>);
          break;
        case 7:
 -        launch_shared(AttentionSharedRowsKernel<7, 1>);
-+        q8 ? launch_shared(AttentionSharedRowsKernel<7, 1, true>)
-+           : launch_shared(AttentionSharedRowsKernel<7, 1>);
++        q8 == 2   ? launch_shared(AttentionSharedRowsKernel<7, 1, 2>)
++        : q8 == 1 ? launch_shared(AttentionSharedRowsKernel<7, 1, 1>)
++                  : launch_shared(AttentionSharedRowsKernel<7, 1>);
          break;
        default:
 -        launch_shared(AttentionSharedRowsKernel<8, 1>);
-+        q8 ? launch_shared(AttentionSharedRowsKernel<8, 1, true>)
-+           : launch_shared(AttentionSharedRowsKernel<8, 1>);
++        q8 == 2   ? launch_shared(AttentionSharedRowsKernel<8, 1, 2>)
++        : q8 == 1 ? launch_shared(AttentionSharedRowsKernel<8, 1, 1>)
++                  : launch_shared(AttentionSharedRowsKernel<8, 1>);
          break;
      }
      if (z > 1) {
-@@ -11399,9 +11566,9 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
+@@ -11399,9 +11695,13 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                         counts, list_capacity, 0u);
    };
    if (n_tokens <= 2) {
 -    launch(AttentionKernel<2>, 2);
-+    KvQ8() ? launch(AttentionKernel<2, true>, 2) : launch(AttentionKernel<2>, 2);
++    KvFormat() == 2 ? launch(AttentionKernel<2, 2>, 2)
++    : KvFormat() == 1 ? launch(AttentionKernel<2, 1>, 2)
++                      : launch(AttentionKernel<2>, 2);
    } else {
 -    launch(AttentionKernel<4>, 4);
-+    KvQ8() ? launch(AttentionKernel<4, true>, 4) : launch(AttentionKernel<4>, 4);
++    KvFormat() == 2 ? launch(AttentionKernel<4, 2>, 4)
++    : KvFormat() == 1 ? launch(AttentionKernel<4, 1>, 4)
++                      : launch(AttentionKernel<4>, 4);
    }
    if (z > 1) {
      hipLaunchKernelGGL(AttentionMergeKernel, dim3(heads, n_tokens),
-@@ -11457,7 +11624,17 @@ bool WmmaCausalAttention(const float* q, const float* gate,
+@@ -11457,7 +11757,26 @@ bool WmmaCausalAttention(const float* q, const float* gate,
        const dim3 grid(
            (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
            kWmmaKvHeads);
-+      // FACTHHORIUM: kQ8 (6th) reads the Q8 KV rows; kLongUnion (5th) as upstream.
++      // FACTHHORIUM: kQ8 (6th) reads the Q8 (1) or FP4 (2) KV rows; kLongUnion (5th) as upstream.
        if (long_union) {
++        if (KvFp4()) {
++          hipLaunchKernelGGL((WmmaCausalAttentionKernel<kGqa, kPackedQueries,
++                                                        kWmmaKeys, true, true,
++                                                        2>),
++                             grid, dim3(kThreads), 0, stream, q, gate, k_cache,
++                             v_cache, mask, mask_words, out, start_pos,
++                             n_tokens, first_group);
++          return;
++        }
 +        if (KvQ8()) {
 +          hipLaunchKernelGGL((WmmaCausalAttentionKernel<kGqa, kPackedQueries,
 +                                                        kWmmaKeys, true, true,
@@ -2914,10 +3056,18 @@ index 55b2e5d..f8b34ac 100644
          hipLaunchKernelGGL((WmmaCausalAttentionKernel<kGqa, kPackedQueries,
                                                        kWmmaKeys, true, true>),
                             grid, dim3(kThreads), 0, stream, q, gate, k_cache,
-@@ -11465,6 +11642,14 @@ bool WmmaCausalAttention(const float* q, const float* gate,
+@@ -11465,6 +11784,22 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                             first_group);
          return;
        }
++      if (KvFp4()) {  // FACTHHORIUM
++        hipLaunchKernelGGL(
++            (WmmaCausalAttentionKernel<kGqa, kPackedQueries, kWmmaKeys, true,
++                                       false, 2>),
++            grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
++            mask_words, out, start_pos, n_tokens, first_group);
++        return;
++      }
 +      if (KvQ8()) {  // FACTHHORIUM
 +        hipLaunchKernelGGL(
 +            (WmmaCausalAttentionKernel<kGqa, kPackedQueries, kWmmaKeys, true,
@@ -2929,10 +3079,18 @@ index 55b2e5d..f8b34ac 100644
        hipLaunchKernelGGL(
            (WmmaCausalAttentionKernel<kGqa, kPackedQueries, kWmmaKeys, true>),
            grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-@@ -11476,6 +11661,14 @@ bool WmmaCausalAttention(const float* q, const float* gate,
+@@ -11476,6 +11811,22 @@ bool WmmaCausalAttention(const float* q, const float* gate,
      const dim3 grid(
          (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
          kWmmaKvHeads * (kGqa / kWmmaHeads));
++    if (KvFp4()) {  // FACTHHORIUM
++      hipLaunchKernelGGL(
++          (WmmaCausalAttentionKernel<kGqa, kWmmaQueryRows, kWmmaKeys, false,
++                                     false, 2>),
++          grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
++          mask_words, out, start_pos, n_tokens, first_group);
++      return;
++    }
 +    if (KvQ8()) {  // FACTHHORIUM
 +      hipLaunchKernelGGL(
 +          (WmmaCausalAttentionKernel<kGqa, kWmmaQueryRows, kWmmaKeys, false,
@@ -4129,16 +4287,22 @@ index 0000000..d3f0a79
 +}  // namespace qfn_mmq
 diff --git a/src/models/qwen38_flash_next/kv_format.hpp b/src/models/qwen38_flash_next/kv_format.hpp
 new file mode 100644
-index 0000000..2e5cc0b
+index 0000000..6e729cb
 --- /dev/null
 +++ b/src/models/qwen38_flash_next/kv_format.hpp
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,88 @@
 +#pragma once
 +
 +// FACTHHORIUM: the attention KV cache row format of this process.
 +// FACTHHORIUM_KV_Q8=1 stores a row of kv_width values as kv_width int8 codes
-+// followed by kv_width / 32 half scales (ggml q8_0 arithmetic); otherwise rows
-+// are kv_width halves, as in upstream Super ROC. The kernels (kernels.hip.cpp),
++// followed by kv_width / 32 half scales (ggml q8_0 arithmetic).
++// FACTHHORIUM_KV_FP4=1 stores kv_width / 2 bytes of E2M1 (FP4) codes, two per
++// byte (low nibble first), followed by kv_width / 16 half scales, one per 16
++// values: NVFP4's value grid and block size (the KV format Qwen4 was trained
++// for with quantization-aware training), with the block scale kept in FP16
++// instead of FP8 E4M3 plus a per-tensor scale, so no calibration is needed
++// and the rounding error is at most NVFP4's. 5 bits per value. Otherwise
++// rows are kv_width halves, as in upstream Super ROC. The kernels (kernels.hip.cpp),
 +// the session allocations and snapshots (executor.cpp) and the component
 +// cache layout (continuation_layout.cpp) all size rows with KvRowBytes.
 +
@@ -4161,9 +4325,36 @@ index 0000000..2e5cc0b
 +  return on;
 +}
 +
++/// Whether KV rows are FP4 (FACTHHORIUM_KV_FP4=1). Read once per process;
++/// it wins over FACTHHORIUM_KV_Q8.
++inline bool KvFp4() {
++  static const bool on = [] {
++    const char* env = std::getenv("FACTHHORIUM_KV_FP4");
++    const bool set = env != nullptr && env[0] == '1' && env[1] == '\0';
++    std::fprintf(stderr, "FACTHHORIUM_KV_FP4 %d (attention KV cache rows %s)\n",
++                 set ? 1 : 0,
++                 set ? "FP4: E2M1 codes + a half scale per 16" : "not FP4");
++    return set;
++  }();
++  return on;
++}
++
++/// The row format as the kernels' template argument: 0 F16, 1 Q8, 2 FP4.
++inline int KvFormat() { return KvFp4() ? 2 : (KvQ8() ? 1 : 0); }
++
++/// Whether rows are quantized (Q8 or FP4), not F16.
++inline bool KvQuant() { return KvFormat() != 0; }
++
 +/// Bytes of one cache row of `kv_width` values (a multiple of 32).
 +inline std::size_t KvRowBytes(std::size_t kv_width) {
-+  return KvQ8() ? kv_width + (kv_width / 16) : kv_width * 2;
++  switch (KvFormat()) {
++    case 2:
++      return (kv_width / 2) + (kv_width / 8);
++    case 1:
++      return kv_width + (kv_width / 16);
++    default:
++      return kv_width * 2;
++  }
 +}
 +
 +/// FACTHHORIUM_KV_SHARED=1: one KV pool of --context rows shared by every

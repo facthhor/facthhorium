@@ -228,7 +228,7 @@ def settings_checks():
             check("f16: no Q8 switch", "FACTHHORIUM_KV_Q8=1" in lean, False)
             fp4 = superroc.engine_command(superroc.read_settings(dict(base, FACTHHORIUM_KV="fp4")), "m", 1, env)
             check("fp4: FP4 switch, no Q8 switch, its tested context",
-                  ("FACTHHORIUM_KV_FP4=1" in fp4, "FACTHHORIUM_KV_Q8=1" in fp4, "--context 491520" in " ".join(fp4)),
+                  ("FACTHHORIUM_KV_FP4=1" in fp4, "FACTHHORIUM_KV_Q8=1" in fp4, "--context 512000" in " ".join(fp4)),
                   (True, False, True))
             try:
                 superroc.read_settings(dict(base, FACTHHORIUM_WEIGHTS="ud-iq4xs", FACTHHORIUM_KV="fp4"))

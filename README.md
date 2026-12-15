@@ -160,7 +160,7 @@ SHA-256: GSQ shard 1 `187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3
 |---|---|---|
 | `FACTHHORIUM_WEIGHTS` | `gsq-iq3xxs`, `gsq-iq3s` (GSQ-RCO IQ3_S, 16.6 GB: ISTA's KLD 0.085 vs IQ3_XXS's 0.113; FP4 KV only) or `ud-iq4xs` | `gsq-iq3xxs` |
 | `FACTHHORIUM_KV` | `q8`, `fp4` (GSQ only: NVFP4 values with an FP16 scale per 16, the format Qwen4 was trained for, 41% smaller than Q8) or `f16` | `q8` |
-| `FACTHHORIUM_CONTEXT` | 2,048 to 1,048,576 (the model's native window) | `q8`: 307,200 (GSQ, about 3.3-3.5 GiB of system memory left on 32 GB with the pool full) or 225,280 (UD-IQ4_XS, about 2 GiB); `fp4`: 491,520 on `gsq-iq3xxs` (4.5 GiB left at the lowest, one session), 360,448 on `gsq-iq3s` (the memory of `gsq-iq3xxs` + `q8` at 307,200); `f16`: 65,536 |
+| `FACTHHORIUM_CONTEXT` | 2,048 to 1,048,576 (the model's native window) | `q8`: 307,200 (GSQ, about 3.3-3.5 GiB of system memory left on 32 GB with the pool full) or 225,280 (UD-IQ4_XS, about 2 GiB); `fp4`: 512,000 on `gsq-iq3xxs` (rati0's default; about 1.9 GiB of system memory left with the pool full on a desktop using 5-6 GiB), 360,448 on `gsq-iq3s` (the memory of `gsq-iq3xxs` + `q8` at 307,200); `f16`: 65,536 |
 | `FACTHHORIUM_VISION` | `on` or `off`; off never loads the projector | `on` |
 | `FACTHHORIUM_DRAFT_DEPTH` | MTP draft tokens per step, 0 to 3; 0 turns MTP off; 2 is the tested depth | 2 |
 | `FACTHHORIUM_MAX_TOKENS` | output limit for requests that don't set `max_tokens`; Super ROC also cuts every reply to the context left | 32,768, or half a smaller context |

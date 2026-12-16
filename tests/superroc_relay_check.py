@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 LOGS = tempfile.mkdtemp()
 os.environ["FACTHHORIUM_LOG_DIR"] = LOGS
 os.environ["FACTHHORIUM_MODEL"] = "qwen4"
+os.environ["FACTHHORIUM_CACHE_DISK_DIR"] = str(Path(LOGS, "disk-tier"))
+os.environ["RATIO_SLOT_DIR"] = str(Path(LOGS, "slots"))
+os.environ.pop("FACTHHORIUM_CACHE_DISK", None)
 for name in ("FACTHHORIUM_PRESET", "FACTHHORIUM_LORA", "FACTHHORIUM_CONTEXT", "FACTHHORIUM_KV"):
     os.environ.pop(name, None)
 sys.path.insert(0, str(ROOT))
@@ -111,10 +114,45 @@ async def relay_checks():
     status, body = await ask(port, "POST", "/v1/chat/completions", chat)
     check("other 400 passes through unchanged", (status, body), (400, INVALID))
 
+    final = {"content": "\n", "stop": True, "tokens_predicted": 1, "tokens_evaluated": 29244}
+    fake.reply = response(200, b"data: " + json.dumps(final).encode() + b"\n\n", b"text/event-stream")
+    status, _ = await ask(port, "POST", "/completion", {"prompt": [1, 2, 3], "n_predict": 0, "stream": True})
+    check("completion (h0t prefill, one SSE event): the context the engine holds", (status, server._SLOTS["context"]),
+          (200, 29245))
+    fake.reply = response(200, json.dumps(dict(final, tokens_evaluated=500)).encode())
+    status, _ = await ask(port, "POST", "/completion", {"prompt": "x", "n_predict": 0})
+    check("completion (plain): the context the engine holds", (status, server._SLOTS["context"]), (200, 501))
     before = len(fake.requests)
-    for action in ("save", "park", "restore"):
-        status, body = await ask(port, "POST", f"/slots/0?action={action}", {"filename": "y.bin", "in_place": True})
-        check(f"slot {action}: 501", status, 501)
+    slots = Path(LOGS, "slots")
+    check("slot: the disk tier is on by default, in the test's folder",
+          server.DISK_TIER is not None and server.DISK_TIER[0] == Path(LOGS, "disk-tier"), True)
+    status, body = await ask(port, "POST", "/slots/0?action=save", {"filename": "y.bin", "in_place": True})
+    saved = json.loads(body)
+    check("slot save: 200, never in place, kept by the disk tier",
+          (status, saved.get("in_place"), saved.get("kept")), (200, False, "disk-tier"))
+    check("slot save: n_saved is the context after the last reply", saved.get("n_saved"), server._SLOTS["context"])
+    marker = json.loads((slots / "y.bin").read_text())
+    check("slot save: a marker file in the slot folder", (marker["format"], marker["tokens"]),
+          (server.MARKER_FORMAT, saved.get("n_saved")))
+    status, body = await ask(port, "POST", "/slots/0?action=restore", {"filename": "y.bin"})
+    check("slot restore: n_restored from the marker", (status, json.loads(body).get("n_restored")),
+          (200, saved.get("n_saved")))
+    (slots / "llama.bin").write_bytes(b"\x01\x02\x03\x04 llama-server state")
+    status, _ = await ask(port, "POST", "/slots/0?action=restore", {"filename": "llama.bin"})
+    check("slot restore: another engine's file is refused", status, 400)
+    status, _ = await ask(port, "POST", "/slots/0?action=restore", {"filename": "missing.bin"})
+    check("slot restore: a missing file is 404", status, 404)
+    status, _ = await ask(port, "POST", "/slots/0?action=save", {"filename": "../escape.bin"})
+    check("slot save: a path is refused", status, 400)
+    status, _ = await ask(port, "POST", "/slots/0?action=park", {})
+    check("slot park: 501", status, 501)
+    tier, server.DISK_TIER = server.DISK_TIER, None
+    try:
+        for action in ("save", "restore"):
+            status, _ = await ask(port, "POST", f"/slots/0?action={action}", {"filename": "y.bin"})
+            check(f"slot {action} with the disk tier off: 501", status, 501)
+    finally:
+        server.DISK_TIER = tier
     check("slot actions never reach the engine", len(fake.requests), before)
 
     fake.reply = response(200, b'{"data":[{"id":"qwen4-35b-a3b"}]}')
@@ -173,26 +211,19 @@ def settings_checks():
         old_root = superroc.ROOT
         superroc.ROOT = Path(tmp)
         try:
-            env = {"FACTHHORIUM_SUPERROC_BIN": str(real / "superroc")}
+            env = {"FACTHHORIUM_SUPERROC_BIN": str(real / "superroc"), "FACTHHORIUM_CACHE_DISK": "off"}
             command = superroc.engine_command(superroc.read_settings(base), "qwen4-35b-a3b", 9999, env)
             text = " ".join(command)
-            import resource
-            cache_env = dict(env, FACTHHORIUM_CACHE_DISK_DIR=str(Path(tmp) / "cache"))
-            check("disk cache: off under the default 8 MiB locked-memory limit",
-                  superroc.cache_disk(cache_env, 8 * 2**20)[0], None)
-            check("disk cache: on when the limit covers the 4 GiB of snapshots",
-                  superroc.cache_disk(cache_env, resource.RLIM_INFINITY)[0][1:], (16 * 2**30, 4 * 2**30))
-            check("disk cache: FACTHHORIUM_CACHE_DISK=off wins over the limit",
-                  superroc.cache_disk(dict(cache_env, FACTHHORIUM_CACHE_DISK="off"), resource.RLIM_INFINITY)[0], None)
-            real_cache_disk = superroc.cache_disk
-            superroc.cache_disk = lambda environ: real_cache_disk(environ, resource.RLIM_INFINITY)
-            try:
-                on = " ".join(superroc.engine_command(superroc.read_settings(base), "m", 1, cache_env))
-            finally:
-                superroc.cache_disk = real_cache_disk
-            check("command: with the tier on, the cache is mounted read-write with an unlimited memlock and 4 GiB RAM",
-                  all(f in on for f in (f"{Path(tmp) / 'cache'}:/cache:rw", "--ulimit memlock=-1:-1",
-                      "--cache-disk /cache --cache-disk-bytes 17179869184", "--cache-ram-bytes 4294967296")), True)
+            cache_env = dict(env, FACTHHORIUM_CACHE_DISK="auto", FACTHHORIUM_CACHE_DISK_DIR=str(Path(tmp) / "cache"))
+            check("disk cache: on by default, 12 GiB disk and 0.5 GiB RAM, whatever the locked-memory limit",
+                  superroc.cache_disk(cache_env)[0][1:], (12 * 2**30, 2**29))
+            check("disk cache: FACTHHORIUM_CACHE_DISK=off turns it off",
+                  superroc.cache_disk(dict(cache_env, FACTHHORIUM_CACHE_DISK="off"))[0], None)
+            on = " ".join(superroc.engine_command(superroc.read_settings(base), "m", 1, cache_env))
+            check("command: with the tier on, the cache is mounted read-write, 0.5 GiB RAM, no ulimit",
+                  all(f in on for f in (f"{Path(tmp) / 'cache'}:/cache:rw",
+                      "--cache-disk /cache --cache-disk-bytes 12884901888", "--cache-ram-bytes 536870912"))
+                  and "--ulimit" not in on, True)
             check("command: without it, the 32 MiB RAM cap and no disk", "--cache-disk" not in text
                   and f"--cache-ram-bytes {superroc.CACHE_RAM_BYTES}" in text, True)
             check("command: Q8 KV switch", "FACTHHORIUM_KV_Q8=1" in command, True)

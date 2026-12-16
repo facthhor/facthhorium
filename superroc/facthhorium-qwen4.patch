@@ -518,11 +518,225 @@ index f9fb80e..48f3db1 100644
    [[nodiscard]] std::size_t capacity() const noexcept;
  
  private:
+diff --git a/src/cli/serve/http_server.cpp b/src/cli/serve/http_server.cpp
+index d275f41..92f7a1a 100644
+--- a/src/cli/serve/http_server.cpp
++++ b/src/cli/serve/http_server.cpp
+@@ -1698,6 +1698,46 @@ HttpResponse AnthropicCountTokens(const HttpRequest& req,
+                       "invalid_prompt");
+ }
+ 
++// FACTHHORIUM: llama-server's POST /tokenize ({"content": text} ->
++// {"tokens": [...]}), tokenized the way /completion reads a raw prompt:
++// control-token text is parsed, so parse_special false is refused.
++HttpResponse LlamaTokenize(const HttpRequest& req, TextGenerationBackend& b) {
++  json::Value body;
++  try {
++    body = json::parse(req.body);
++  } catch (const std::exception& e) {
++    return Err(400, "Bad Request", e.what(), "invalid_request_error",
++               "parse_error");
++  }
++  if (const auto* chat = body.find("template");
++      chat != nullptr && !chat->is_null())
++    return HandleTemplateTokenize(req, body, b);
++  const auto* content = body.find("content");
++  if (content == nullptr || !content->is_string())
++    return Err(400, "Bad Request", "'content' must be a string",
++               "invalid_request_error", "invalid_request");
++  if (const auto* parse = body.find("parse_special");
++      parse != nullptr && parse->is_bool() && !parse->as_bool())
++    return Err(400, "Bad Request",
++               "parse_special false is not supported: control-token text is "
++               "always parsed, as /completion reads it",
++               "invalid_request_error", "unsupported_option");
++  if (const auto* pieces = body.find("with_pieces");
++      pieces != nullptr && pieces->is_bool() && pieces->as_bool())
++    return Err(400, "Bad Request", "with_pieces is not supported",
++               "invalid_request_error", "unsupported_option");
++  const auto tokens = b.tokenize_raw(content->str());
++  if (!tokens)
++    return Err(501, "Not Implemented", "this model's backend cannot tokenize",
++               "not_supported_error", "not_supported");
++  json::Value list = json::Value::array();
++  for (const auto token : *tokens)
++    list.push_back(json::Value(static_cast<std::int64_t>(token)));
++  json::Value resp = json::Value::object();
++  resp["tokens"] = std::move(list);
++  return Ok(resp);
++}
++
+ HttpResponse LlamaCompletion(const HttpRequest& req,
+                              TextGenerationBackend& b) try {
+   json::Value body;
+@@ -1707,6 +1747,22 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
+     return Err(400, "Bad Request", e.what(), "invalid_request_error",
+                "parse_error");
+   }
++  // FACTHHORIUM: llama-server reads the prompt and generates nothing for
++  // n_predict 0 (rati0's h0t prefill and slot rewind send it). Generation
++  // here needs one token: it is generated and returned, and the cache keeps
++  // the prompt's end as for any request.
++  if (const auto* n = body.find("n_predict");
++      n != nullptr && n->is_number() && n->as_double() == 0.0)
++    body["n_predict"] = 1;
++  // FACTHHORIUM: stream true is answered as one event (the final object,
++  // as llama-server's last chunk carries it), after the whole generation;
++  // prompt progress is not reported. rati0's h0t prefill streams.
++  bool stream_once = false;
++  if (const auto* stream = body.find("stream");
++      stream != nullptr && stream->is_bool() && stream->as_bool()) {
++    stream_once = true;
++    body["stream"] = false;
++  }
+ 
+   std::size_t max_tokens = 0;
+   sampling::SamplingConfig sampling_config;
+@@ -1717,10 +1773,24 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
+   }
+ 
+   const auto* input = body.find("prompt");
+-  if (input == nullptr || !input->is_string() || input->str().empty()) {
++  // FACTHHORIUM: a prompt of token ids, as llama-server takes it.
++  std::optional<std::vector<std::uint32_t>> prompt_ids;
++  if (input != nullptr && input->is_array()) {
++    prompt_ids.emplace();
++    for (const auto& id : input->items()) {
++      if (!id.is_number() || id.as_double() < 0 ||
++          id.as_double() != static_cast<double>(static_cast<std::uint32_t>(
++                                id.as_double())))
++        return InvalidCompatibilityRequest(
++            "'prompt' must be a nonempty string or an array of token ids");
++      prompt_ids->push_back(static_cast<std::uint32_t>(id.as_double()));
++    }
++    if (prompt_ids->empty())
++      return InvalidCompatibilityRequest("'prompt' must not be empty");
++  } else if (input == nullptr || !input->is_string() || input->str().empty()) {
+     return InvalidCompatibilityRequest("'prompt' must be a nonempty string");
+   }
+-  const std::string prompt = input->str();
++  const std::string prompt = prompt_ids ? std::string{} : input->str();
+   std::vector<std::string> stop_sequences;
+   if (const auto error = ParseStopSequences(
+           body.find("stop"), StopSequenceFormat::kOpenAi, &stop_sequences))
+@@ -1733,9 +1803,21 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
+     cache_prompt = value->as_bool();
+   }
+ 
++  std::optional<TextGenerationBackend::Result> by_ids;
++  if (prompt_ids) {
++    by_ids = b.complete_tokens(std::move(*prompt_ids), max_tokens,
++                               sampling_config, req.is_cancelled,
++                               req.client_id, stop_sequences, cache_prompt);
++    if (!by_ids)
++      return Err(501, "Not Implemented",
++                 "this model's backend takes a text prompt only",
++                 "not_supported_error", "not_supported");
++  }
+   const auto res =
+-      b.complete(prompt, max_tokens, sampling_config, req.is_cancelled, {},
+-                 req.client_id, stop_sequences, cache_prompt);
++      by_ids ? std::move(*by_ids)
++             : b.complete(prompt, max_tokens, sampling_config,
++                          req.is_cancelled, {}, req.client_id, stop_sequences,
++                          cache_prompt);
+   // A cancelled generation stopped early, so its text is cut short. Answer
+   // with an error instead of a success that looks complete.
+   if (res.cancelled)
+@@ -1765,6 +1847,13 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
+   resp["tokens"] = std::move(token_ids);
+   resp["timings"] = GenerationTimings(res);
+   resp["usage"] = UsageJson(res);
++  if (stream_once)
++    return WithTiming(
++        HttpResponse{.status = 200,
++                     .reason = "OK",
++                     .body = "data: " + resp.dump() + "\n\n",
++                     .headers = {{"Content-Type", "text/event-stream"}}},
++        res);
+   return WithTiming(Ok(resp), res);
+ } catch (const std::length_error& error) {
+   return Err(400, "Bad Request", error.what(), "invalid_request_error",
+@@ -2314,6 +2403,8 @@ void HttpServer::register_routes() {
+   add("POST", "/rerank", NotImplemented);
+   add("POST", "/infill", NotImplemented);
+   add("POST", "/completion", LlamaCompletion);
++  add("POST", "/tokenize", LlamaTokenize);
++  add("POST", "/apply-template", HandleApplyTemplate);
+   add("GET", "/props", LlamaProps);
+   add("GET", "/slots", LlamaSlots);
+   add("GET", "/v1/slots", LlamaSlots);
 diff --git a/src/cli/serve/inference_backend.cpp b/src/cli/serve/inference_backend.cpp
-index eeb5927..293822a 100644
+index eeb5927..0cff064 100644
 --- a/src/cli/serve/inference_backend.cpp
 +++ b/src/cli/serve/inference_backend.cpp
-@@ -4569,6 +4569,19 @@ public:
+@@ -4550,6 +4550,65 @@ public:
+                                  image_cache_);
+   }
+ 
++  // FACTHHORIUM: the text PrepareQwenPrompt tokenizes: the same template
++  // profile (the tokenizer picks Qwen4's) and options, so a client that
++  // renders a head here and sends it to /completion gets the tokens a chat
++  // request with that head starts with (rati0's h0t).
++  [[nodiscard]] std::optional<std::string> RenderPromptText(
++      const ChatRequest& request) const override {
++    const auto& tokenizer = model_->tokenizer();
++    const auto options = QwenChatOptions(request, max_context_, &tokenizer);
++    // The profile models::qwen::vision::Prepare renders with.
++    return tokenization::QwenChatTemplate::RenderForProfile(
++        tokenizer.UsesQwen4PreTokenizer()
++            ? tokenization::QwenChatTemplate::Profile::kQwen4
++            : tokenization::QwenChatTemplate::Profile::kQwen38Reasoning,
++        request.messages,
++        request.tool_choice == ChatRequest::ToolChoice::kNone
++            ? std::span<const tokenization::ChatTool>{}
++            : std::span<const tokenization::ChatTool>{request.tools},
++        options);
++  }
++
++  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderPrefixTokens(
++      const ChatRequest& request, std::string_view prefix) const override {
++    const auto& tokenizer = model_->tokenizer();
++    const auto options = QwenChatOptions(request, max_context_, &tokenizer);
++    std::vector<std::size_t> offsets;
++    std::vector<tokenization::ContentSpan> spans;
++    std::size_t stable = 0;
++    std::string error;
++    const auto rendered = tokenization::QwenChatTemplate::RenderForProfile(
++        tokenizer.UsesQwen4PreTokenizer()
++            ? tokenization::QwenChatTemplate::Profile::kQwen4
++            : tokenization::QwenChatTemplate::Profile::kQwen38Reasoning,
++        request.messages,
++        request.tool_choice == ChatRequest::ToolChoice::kNone
++            ? std::span<const tokenization::ChatTool>{}
++            : std::span<const tokenization::ChatTool>{request.tools},
++        options, &error, &offsets, &stable, &spans);
++    if (!rendered)
++      throw std::invalid_argument(error);
++    if (!std::string_view(*rendered).starts_with(prefix))
++      throw std::invalid_argument(
++          "'content' is not the start of the template's rendered prompt");
++    tokenization::TokenizerOptions tok;
++    tok.add_bos = false;
++    tok.add_eos = false;
++    tok.parse_special_tokens = true;
++    auto head = tokenization::QwenChatTemplate::EncodeRendered(
++        tokenizer, *rendered, 0, prefix.size(), spans, tok);
++    // A cut inside a token would start the request that follows with a
++    // different reading: the whole prompt must begin with exactly these.
++    const auto whole = tokenization::QwenChatTemplate::EncodeRendered(
++        tokenizer, *rendered, 0, rendered->size(), spans, tok);
++    if (head.size() > whole.size() ||
++        !std::equal(head.begin(), head.end(), whole.begin()))
++      throw std::invalid_argument(
++          "'content' does not end on a token boundary of the rendered prompt");
++    return std::vector<TextRunnerToken>(head.begin(), head.end());
++  }
++
+   void SetPromptContext(
+       TextRunnerState& state,
+       std::shared_ptr<const TextPromptContext> context) const override {
+@@ -4569,6 +4628,19 @@ public:
      return model_->tokenizer().Decode(tokens);
    }
  
@@ -542,8 +756,127 @@ index eeb5927..293822a 100644
    [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
      throw std::logic_error(
          "Flash-Next execution slots are owned by the component cache");
+@@ -7069,6 +7141,94 @@ std::size_t InferenceBackend::count_tokens(std::string_view text) const {
+ #endif
+ }
+ 
++std::optional<InferenceBackend::Result> InferenceBackend::complete_tokens(
++    std::vector<std::uint32_t> prompt, std::size_t max_tokens,
++    const sampling::SamplingConfig& sampling_config,
++    const CancellationCheck& is_cancelled, std::string_view client_id,
++    const std::vector<std::string>& stop_sequences, bool cache_prompt) {
++#if defined(ENGINE_ENABLE_HIP)
++  const auto request_start = Clock::now();
++  const auto state = impl_->Snapshot();
++  if (state == nullptr) {
++    return std::nullopt;
++  }
++  // The client's ids exactly: no BOS is added (llama-server does the same
++  // for a token prompt).
++  std::vector<TextRunnerToken> tokens(prompt.begin(), prompt.end());
++  return impl_->GenerateScheduled(state, std::move(tokens), request_start,
++                                  max_tokens, sampling_config, is_cancelled,
++                                  {}, std::string(client_id), {}, cache_prompt,
++                                  0, stop_sequences);
++#else
++  (void)prompt;
++  (void)max_tokens;
++  (void)sampling_config;
++  (void)is_cancelled;
++  (void)client_id;
++  (void)stop_sequences;
++  (void)cache_prompt;
++  return std::nullopt;
++#endif
++}
++
++std::optional<std::vector<std::uint32_t>> InferenceBackend::tokenize_raw(
++    std::string_view text) const {
++#if defined(ENGINE_ENABLE_HIP)
++  const auto state = impl_->Snapshot();
++  if (state == nullptr) {
++    return std::nullopt;
++  }
++  const auto tokens = state->scheduler->runner().TokenizeRawPrompt(text);
++  return std::vector<std::uint32_t>(tokens.begin(), tokens.end());
++#else
++  (void)text;
++  return std::nullopt;
++#endif
++}
++
++std::optional<std::vector<std::uint32_t>>
++InferenceBackend::template_prefix_tokens(const ChatRequest& request,
++                                         std::string_view prefix) const {
++#if defined(ENGINE_ENABLE_HIP)
++  const auto state = impl_->Snapshot();
++  if (state == nullptr) {
++    return std::nullopt;
++  }
++  auto sampling = sampling::SamplingConfig{};
++  auto constrained =
++      ConstrainChatRequest(request, state->scheduler->runner(), &sampling);
++  const auto& effective_request = constrained ? *constrained : request;
++  const auto tokens = state->scheduler->runner().RenderPrefixTokens(
++      effective_request, prefix);
++  if (!tokens)
++    return std::nullopt;
++  return std::vector<std::uint32_t>(tokens->begin(), tokens->end());
++#else
++  (void)request;
++  (void)prefix;
++  return std::nullopt;
++#endif
++}
++
++std::optional<std::string> InferenceBackend::render_chat_prompt(
++    const ChatRequest& request) const {
++#if defined(ENGINE_ENABLE_HIP)
++  const auto state = impl_->Snapshot();
++  if (state == nullptr) {
++    return std::nullopt;
++  }
++  // The same preparation as chat() and count_chat_tokens().
++  auto sampling = sampling::SamplingConfig{};
++  auto constrained =
++      ConstrainChatRequest(request, state->scheduler->runner(), &sampling);
++  const auto& effective_request = constrained ? *constrained : request;
++  return state->scheduler->runner().RenderPromptText(effective_request);
++#else
++  (void)request;
++  return std::nullopt;
++#endif
++}
++
+ std::optional<std::size_t> InferenceBackend::count_chat_tokens(
+     const ChatRequest& request) const {
+ #if defined(ENGINE_ENABLE_HIP)
+diff --git a/src/cli/serve/inference_backend.hpp b/src/cli/serve/inference_backend.hpp
+index 5141154..7ad07c6 100644
+--- a/src/cli/serve/inference_backend.hpp
++++ b/src/cli/serve/inference_backend.hpp
+@@ -262,6 +262,19 @@ public:
+   /// Prompt tokens of a chat request as generation would prepare them.
+   [[nodiscard]] std::optional<std::size_t> count_chat_tokens(
+       const ChatRequest& request) const override;
++  std::optional<Result> complete_tokens(
++      std::vector<std::uint32_t> prompt, std::size_t max_tokens,
++      const sampling::SamplingConfig& sampling,
++      const CancellationCheck& is_cancelled, std::string_view client_id,
++      const std::vector<std::string>& stop_sequences,
++      bool cache_prompt) override;
++  [[nodiscard]] std::optional<std::vector<std::uint32_t>> tokenize_raw(
++      std::string_view text) const override;
++  [[nodiscard]] std::optional<std::string> render_chat_prompt(
++      const ChatRequest& request) const override;
++  [[nodiscard]] std::optional<std::vector<std::uint32_t>>
++  template_prefix_tokens(const ChatRequest& request,
++                         std::string_view prefix) const override;
+ 
+ private:
+   struct Impl;
 diff --git a/src/cli/serve/openai_chat.cpp b/src/cli/serve/openai_chat.cpp
-index 3608da8..d57d906 100644
+index 3608da8..ad8538e 100644
 --- a/src/cli/serve/openai_chat.cpp
 +++ b/src/cli/serve/openai_chat.cpp
 @@ -47,6 +47,15 @@ namespace superroc::server {
@@ -582,6 +915,166 @@ index 3608da8..d57d906 100644
                err["error"] = std::move(detail);
                stream_log->error_event_sent = writer(Sse(err));
                (void)writer("data: [DONE]\n\n");
+@@ -6232,4 +6245,80 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
+   }
+ }
+ 
++// FACTHHORIUM: llama-server's POST /apply-template: the body a chat request
++// would send, answered with {"prompt": <the rendered template>} and nothing
++// generated. rati0's h0t renders a session head here, reads it with
++// /completion and keeps it in the disk tier for the chats that start with it.
++HttpResponse HandleApplyTemplate(const HttpRequest& request,
++                                 TextGenerationBackend& backend) {
++  ParsedChatRequest parsed;
++  const auto defaults = backend.sampling_defaults();
++  parsed.max_tokens = defaults.max_tokens;
++  parsed.sampling = defaults.sampling;
++  if (auto error = ParseRequest(request, backend, &parsed); error.has_value()) {
++    return std::move(*error);
++  }
++  try {
++    const auto prompt = backend.render_chat_prompt(parsed.chat);
++    if (!prompt) {
++      return Error(501, "Not Implemented",
++                   "this model's backend cannot render its template alone",
++                   "not_supported");
++    }
++    json::Value body = json::Value::object();
++    body["prompt"] = *prompt;
++    return {.status = 200, .reason = "OK", .body = body.dump()};
++  } catch (const std::invalid_argument& exception) {
++    return Error(400, "Bad Request", exception.what(), "invalid_prompt");
++  } catch (const std::length_error& exception) {
++    return Error(400, "Bad Request", exception.what(),
++                 "context_length_exceeded");
++  }
++}
++
++// FACTHHORIUM: POST /tokenize with "template" (a Chat Completions body):
++// "content" must start that body's rendered prompt; the answer is the
++// tokens the chat path reads for it, so a client that prefills them with
++// /completion lands on the prefix a chat request with that body extends,
++// even where message text spells a control token (rati0's h0t heads quote
++// <|im_start|>).
++HttpResponse HandleTemplateTokenize(const HttpRequest& request,
++                                    const json::Value& body,
++                                    TextGenerationBackend& backend) {
++  const auto* content = body.find("content");
++  const auto* chat_body = body.find("template");
++  if (content == nullptr || !content->is_string() || chat_body == nullptr ||
++      !chat_body->is_object())
++    return Error(400, "Bad Request",
++                 "'content' must be a string and 'template' an object",
++                 "invalid_request");
++  HttpRequest inner = request;
++  inner.body = chat_body->dump();
++  ParsedChatRequest parsed;
++  const auto defaults = backend.sampling_defaults();
++  parsed.max_tokens = defaults.max_tokens;
++  parsed.sampling = defaults.sampling;
++  if (auto error = ParseRequest(inner, backend, &parsed); error.has_value())
++    return std::move(*error);
++  try {
++    const auto tokens =
++        backend.template_prefix_tokens(parsed.chat, content->str());
++    if (!tokens)
++      return Error(501, "Not Implemented",
++                   "this model's backend cannot tokenize in a template",
++                   "not_supported");
++    json::Value list = json::Value::array();
++    for (const auto token : *tokens)
++      list.push_back(json::Value(static_cast<long long>(token)));
++    json::Value response = json::Value::object();
++    response["tokens"] = std::move(list);
++    return {.status = 200, .reason = "OK", .body = response.dump()};
++  } catch (const std::invalid_argument& exception) {
++    return Error(400, "Bad Request", exception.what(), "invalid_prompt");
++  } catch (const std::length_error& exception) {
++    return Error(400, "Bad Request", exception.what(),
++                 "context_length_exceeded");
++  }
++}
++
+ }  // namespace superroc::server
+diff --git a/src/cli/serve/openai_chat.hpp b/src/cli/serve/openai_chat.hpp
+index b0df4f3..01257e7 100644
+--- a/src/cli/serve/openai_chat.hpp
++++ b/src/cli/serve/openai_chat.hpp
+@@ -19,6 +19,17 @@ void SetAcceptAnyModelName(bool accept);
+ HttpResponse HandleOpenAiChat(const HttpRequest& request,
+                               TextGenerationBackend& backend);
+ 
++/// FACTHHORIUM: llama-server's POST /apply-template (the rendered chat
++/// template for a Chat Completions body, nothing generated).
++HttpResponse HandleApplyTemplate(const HttpRequest& request,
++                                 TextGenerationBackend& backend);
++
++/// FACTHHORIUM: POST /tokenize with a "template" chat body: the chat path's
++/// tokens for "content", which must start that body's rendered prompt.
++HttpResponse HandleTemplateTokenize(const HttpRequest& request,
++                                    const json::Value& body,
++                                    TextGenerationBackend& backend);
++
+ /// Request fields the Chat Completions endpoint accepts, mirroring
+ /// ParseRequest (plus the sampling fields ParseSamplingConfig reads). The
+ /// /props support list and the parser-acceptance test share it.
+diff --git a/src/cli/serve/text_generation_backend.hpp b/src/cli/serve/text_generation_backend.hpp
+index b9eac19..58278cf 100644
+--- a/src/cli/serve/text_generation_backend.hpp
++++ b/src/cli/serve/text_generation_backend.hpp
+@@ -380,6 +380,19 @@ public:
+                       const CancellationCheck& is_cancelled = {},
+                       const TokenCallback& on_token = {}) = 0;
+ 
++  /// FACTHHORIUM: complete() for a prompt the client sent as token ids
++  /// (llama-server's /completion accepts both). Empty when the backend
++  /// cannot take tokens.
++  virtual std::optional<Result> complete_tokens(
++      std::vector<std::uint32_t> /*prompt*/, std::size_t /*max_tokens*/,
++      const sampling::SamplingConfig& /*sampling*/,
++      const CancellationCheck& /*is_cancelled*/ = {},
++      std::string_view /*client_id*/ = "anonymous",
++      const std::vector<std::string>& /*stop_sequences*/ = {},
++      bool /*cache_prompt*/ = true) {
++    return std::nullopt;
++  }
++
+   Result complete(std::string_view prompt, std::size_t max_tokens,
+                   float temperature, const CancellationCheck& is_cancelled = {},
+                   const TokenCallback& on_token = {},
+@@ -433,6 +446,32 @@ public:
+       const ChatRequest&) const {
+     return std::nullopt;
+   }
++
++  /// FACTHHORIUM: llama-server's POST /tokenize: a raw prompt's tokens, the
++  /// way /completion reads it (control-token text is parsed). Empty when the
++  /// backend cannot tell.
++  [[nodiscard]] virtual std::optional<std::vector<std::uint32_t>> tokenize_raw(
++      std::string_view) const {
++    return std::nullopt;
++  }
++
++  /// FACTHHORIUM: llama-server's POST /apply-template: the text the chat
++  /// template renders for a request, without generating. Empty when the
++  /// backend cannot render it on its own.
++  [[nodiscard]] virtual std::optional<std::string> render_chat_prompt(
++      const ChatRequest&) const {
++    return std::nullopt;
++  }
++
++  /// FACTHHORIUM: the tokens a chat request's prompt starts with, for the
++  /// first `prefix` bytes of its rendered template, read as the chat path
++  /// reads them (message text stays text even where it spells a control
++  /// token). Throws std::invalid_argument when `prefix` does not start the
++  /// rendered template or does not end on a token boundary.
++  [[nodiscard]] virtual std::optional<std::vector<std::uint32_t>>
++  template_prefix_tokens(const ChatRequest&, std::string_view) const {
++    return std::nullopt;
++  }
+ };
+ 
+ inline std::shared_ptr<TextGenerationBackend::GenerationRequest>
 diff --git a/src/cli/serve/text_generation_scheduler.cpp b/src/cli/serve/text_generation_scheduler.cpp
 index 0761fd0..f69327a 100644
 --- a/src/cli/serve/text_generation_scheduler.cpp
@@ -675,10 +1168,29 @@ index fbe4e68..477d44e 100644
 +
  }  // namespace superroc::server
 diff --git a/src/cli/serve/text_model_runner.hpp b/src/cli/serve/text_model_runner.hpp
-index 05c16da..0e2b42b 100644
+index 05c16da..5500fae 100644
 --- a/src/cli/serve/text_model_runner.hpp
 +++ b/src/cli/serve/text_model_runner.hpp
-@@ -504,6 +504,15 @@ public:
+@@ -450,6 +450,18 @@ public:
+   }
+   [[nodiscard]] virtual std::optional<std::vector<TextRunnerToken>>
+   RenderAndTokenize(const ChatRequest& request) const = 0;
++  /// FACTHHORIUM: the prompt text PreparePrompt tokenizes, for /apply-template;
++  /// nullopt where this runner does not render it on its own.
++  [[nodiscard]] virtual std::optional<std::string> RenderPromptText(
++      const ChatRequest&) const {
++    return std::nullopt;
++  }
++  /// FACTHHORIUM: the chat path's tokens for the first `prefix` bytes of the
++  /// rendered template (TextGenerationBackend::template_prefix_tokens).
++  [[nodiscard]] virtual std::optional<std::vector<TextRunnerToken>>
++  RenderPrefixTokens(const ChatRequest&, std::string_view) const {
++    return std::nullopt;
++  }
+   [[nodiscard]] virtual std::optional<TextPreparedPrompt> PreparePrompt(
+       const ChatRequest& request) const {
+     for (const auto& message : request.messages) {
+@@ -504,6 +516,15 @@ public:
    [[nodiscard]] virtual bool UnconstrainedNativeTools() const { return false; }
    [[nodiscard]] virtual std::string Decode(
        std::span<const TextRunnerToken> tokens) const = 0;
@@ -694,7 +1206,7 @@ index 05c16da..0e2b42b 100644
  
    [[nodiscard]] virtual std::unique_ptr<TextRunnerState> CreateState()
        const = 0;
-@@ -729,6 +738,14 @@ void SetSharedReasoningCloseMessage(std::string text);
+@@ -729,6 +750,14 @@ void SetSharedReasoningCloseMessage(std::string text);
  /// Empty when the variable is unset or empty (the ban is off).
  [[nodiscard]] std::vector<std::string> SharedReasoningWordBanWords();
  
@@ -709,7 +1221,7 @@ index 05c16da..0e2b42b 100644
  /// Bounded pool of opaque runner states with exact-prefix continuation reuse.
  class TextRunnerPool {
  public:
-@@ -877,6 +894,13 @@ public:
+@@ -877,6 +906,13 @@ public:
    [[nodiscard]] std::size_t CachedPrefixTokens(
        std::span<const TextRunnerToken> prompt,
        const TextPromptContext* context) const;

@@ -887,6 +887,123 @@ def slot_error(status, reason, kind, message):
     return json_response(status, reason, {"error": {"code": status, "type": kind, "message": message}})
 
 
+def completion_context(answer):
+    """The tokens the engine holds after a /completion answer (plain JSON, or SSE whose last event is the final
+    object): prompt plus generated. Ignored when the answer carries no counts."""
+    text = answer.decode("utf-8", "replace").strip()
+    if text.startswith("data:"):
+        events = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
+        text = next((e for e in reversed(events) if e.startswith("{")), "")
+    with contextlib.suppress(ValueError, AttributeError, TypeError):
+        final = json.loads(text)
+        evaluated, predicted = final.get("tokens_evaluated"), final.get("tokens_predicted")
+        if isinstance(evaluated, int) and evaluated > 0:
+            _SLOTS["context"] = evaluated + (predicted if isinstance(predicted, int) else 0)
+
+
+# Qwen4 (Super ROC) since v0.7.1: Super ROC writes no slot files, but its disk tier (superroc.py, "--cache-disk")
+# checkpoints every prompt's end and survives an unload or a restart, and a request restores the longest stored
+# prefix of its prompt by itself (2.4 s instead of 54 s for 94,633 tokens after a restart, 2026-12-16). So rati0's
+# slot calls (h0t, pause, model_yield) are answered with a marker file in rati0's slot folder:
+#   save     waits until the disk tier has finished writing, then writes <filename> as a small JSON file (format
+#            MARKER_FORMAT, the token count) and answers n_saved like llama-server; never in place, so a yield
+#            unloads the model instead of parking it;
+#   restore  reads that file back and answers n_restored; nothing is loaded now: the next request finds the
+#            checkpoint on disk (or in RAM) by its prompt. A llama-server slot file is refused (400).
+# A restored conversation reads again at most 2,048 tokens plus its own turn (the disk tier keeps checkpoints at
+# least 2,048 tokens apart). An entry the disk LRU (12 GiB) evicted since is read again in full, as before.
+# With FACTHHORIUM_CACHE_DISK=off every action is refused as before (501).
+MARKER_FORMAT = "g0lden-superroc-disk-checkpoint"
+SLOT_DIR = Path(os.environ.get("RATIO_SLOT_DIR") or "~/.local/share/ai-workspace/slots").expanduser()
+DISK_TIER = superroc.cache_disk(os.environ)[0] if QWEN4 else None
+DISK_QUIET_SECONDS = 2.0
+DISK_WAIT_SECONDS = 180
+
+
+def disk_tier_busy():
+    """(files being written, entries) of the disk tier: a capture is still landing while the first is non-zero."""
+    root = DISK_TIER[0] / "v2"
+    def count(sub):
+        with contextlib.suppress(OSError):
+            return sum(1 for _ in os.scandir(root / sub))
+        return 0
+    return count("tmp"), count("manifests") + count("private")
+
+
+async def wait_disk_quiet():
+    """Until no file is being written and the entry count held for DISK_QUIET_SECONDS; False after the cap."""
+    deadline = time.monotonic() + DISK_WAIT_SECONDS
+    last, since = None, time.monotonic()
+    while time.monotonic() < deadline:
+        busy, entries = await asyncio.to_thread(disk_tier_busy)
+        state = (busy, entries)
+        if state != last:
+            last, since = state, time.monotonic()
+        elif busy == 0 and time.monotonic() - since >= DISK_QUIET_SECONDS:
+            return True
+        await asyncio.sleep(0.25)
+    return False
+
+
+def slot_path(filename):
+    """The slot file for a client name, or None for a name that is not a plain file name."""
+    if not isinstance(filename, str) or not filename or "/" in filename or filename in (".", "..") \
+            or "\0" in filename:
+        return None
+    return SLOT_DIR / filename
+
+
+async def superroc_slot_action(slot, action, request):
+    if DISK_TIER is None:
+        return slot_error(501, "Not Implemented", "not_supported_error",
+                          "the Qwen4 backend keeps conversations only with its disk tier, which is off "
+                          "(FACTHHORIUM_CACHE_DISK); unload the model instead")
+    if action not in ("save", "restore"):
+        return slot_error(501, "Not Implemented", "not_supported_error",
+                          f"slot action {action!r} is not supported by the Qwen4 backend (save and restore are)")
+    path = slot_path(request.get("filename"))
+    if path is None:
+        return slot_error(400, "Bad Request", "invalid_request_error", "filename must be a plain file name")
+    started = time.monotonic()
+    elapsed = lambda: round((time.monotonic() - started) * 1000, 1)
+    async with slot_lock():
+        if action == "save":
+            if not await wait_disk_quiet():
+                log_relay(f"slot {slot} save {path.name}: the disk tier was still writing after "
+                          f"{DISK_WAIT_SECONDS} s; saved anyway")
+            tokens = _SLOTS["context"]
+            marker = {"format": MARKER_FORMAT, "version": 1, "model": MODEL_ID, "tokens": tokens,
+                      "saved": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+            data = (json.dumps(marker) + "\n").encode()
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temp = path.with_name(f".{path.name}.tmp")
+                temp.write_bytes(data)
+                os.replace(temp, path)
+            except OSError as exc:
+                return slot_error(500, "Internal Server Error", "server_error", f"save failed: {exc}")
+            log_relay(f"slot {slot} save: {path.name}, {tokens} tokens kept by the disk tier, {elapsed() / 1000:.1f} s")
+            return json_response(200, "OK", {"id_slot": slot, "filename": path.name, "n_saved": tokens,
+                                             "n_written": len(data), "in_place": False, "kept": "disk-tier",
+                                             "timings": {"save_ms": elapsed()}})
+        try:
+            marker = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return slot_error(404, "Not Found", "not_found_error", f"no slot file {path.name}")
+        except (OSError, ValueError, UnicodeError):
+            marker = None
+        if not isinstance(marker, dict) or marker.get("format") != MARKER_FORMAT \
+                or not isinstance(marker.get("tokens"), int):
+            return slot_error(400, "Bad Request", "invalid_request_error",
+                              f"{path.name} is not a g0lden Qwen4 checkpoint (another engine wrote it)")
+        tokens = marker["tokens"]
+        log_relay(f"slot {slot} restore: {path.name}, {tokens} tokens; the next request reads them from the "
+                  f"disk tier")
+        return json_response(200, "OK", {"id_slot": slot, "filename": path.name, "n_restored": tokens,
+                                         "n_read": 0, "in_place": False, "kept": "disk-tier",
+                                         "timings": {"restore_ms": elapsed()}})
+
+
 async def slot_action(path, slot, action, body):
     """llama.cpp's slot actions, answered in place (see above)."""
     try:
@@ -896,11 +1013,7 @@ async def slot_action(path, slot, action, body):
     if not isinstance(request, dict):
         return slot_error(400, "Bad Request", "invalid_request_error", "the body must be a JSON object")
     if QWEN4:
-        # Super ROC keeps the conversation in GPU memory and can neither write it out nor return its weights
-        # while keeping it, so a caller such as rati0's model_yield unloads the model instead; the next
-        # request reads the conversation again (about 85 s per 100K tokens).
-        return slot_error(501, "Not Implemented", "not_supported_error",
-                          "the Qwen4 backend (Super ROC) cannot save, park or restore a conversation; unload it")
+        return await superroc_slot_action(slot, action, request)
     filename = request.get("filename")
     started = time.monotonic()
     elapsed = lambda: round((time.monotonic() - started) * 1000, 1)
@@ -968,6 +1081,9 @@ async def relay(path, client_reader, client_writer):
         fields = {key.lower(): value.strip() for line in lines[1:] if b":" in line
                   for key, value in [line.split(b":", 1)]}
         is_chat = lines[0].split(b" ")[:2] == [b"POST", b"/v1/chat/completions"]
+        # llama-server's raw /completion (rati0's h0t prefill and slot rewind): its answer's token counts are
+        # what the engine holds afterwards, which a Qwen4 slot save reports
+        is_completion = lines[0].split(b" ")[:2] == [b"POST", b"/completion"]
         if QWEN4 and lines[0].endswith(b" HTTP/1.1"):
             # Super ROC streams HTTP/1.1 responses chunked; asked in HTTP/1.0 it sends the close-delimited SSE
             # that the timing, keepalive and framing code below reads (Loom's framing).
@@ -1094,6 +1210,7 @@ async def relay(path, client_reader, client_writer):
             frames = SSEFrames()
         # a whole (non-streamed) chat answer: its usage is what a slot save in place reports
         plain = bytearray() if is_chat and timing is None and error_status is None else None
+        raw_answer = bytearray() if is_completion else None
         while True:
             side = "upstream read"
             if timing is None:
@@ -1115,6 +1232,8 @@ async def relay(path, client_reader, client_writer):
                 error_body.extend(piece[:65537 - len(error_body)])
             if plain is not None:
                 plain = plain + piece if len(plain) + len(piece) <= 4 * 1024 * 1024 else None
+            if raw_answer is not None:
+                raw_answer = raw_answer + piece if len(raw_answer) + len(piece) <= 4 * 1024 * 1024 else None
             side = "downstream write"
             if frames is not None:
                 await frames.forward(piece, client_writer, timing)
@@ -1131,6 +1250,8 @@ async def relay(path, client_reader, client_writer):
                     choice = (answer.get("choices") or [{}])[0]
                     keep_reply(reply, choice.get("message") or {}, choice.get("finish_reason"))
                     CACHE_WATCH.response(watch, usage, reply)
+        if raw_answer:
+            completion_context(bytes(raw_answer))
         if timing is not None:
             timing.record(started)
             if timing.done and not timing.failed and timing.usage:

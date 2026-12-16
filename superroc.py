@@ -92,20 +92,22 @@ EFFORTS = ("low", "high", "xhigh")  # the reasoning efforts Qwen4's chat templat
 ENGINE_BINARY = "runtime/superroc"  # superroc/build.sh writes it
 ENGINE_IMAGE = "localhost/facthhorium-superroc:rocm7.2.4"
 CONTAINER = "facthhorium-qwen4"
-CACHE_RAM_BYTES = 32 * 1024 * 1024  # snapshots cannot pin memory under the container's memlock limit
-# v0.6.2 (g0lden): Super ROC's restart-safe continuation cache on disk (--cache-disk; its docs/KV-CACHE.md, "The
-# disk tier"). A conversation's checkpoint (at most one per 2,048 tokens) is written when captured and survives
-# the process, so after an unload (rati0's model_yield, a pause, the idle unload) the next turn restores the
-# nearest checkpoint and reads at most 2,048 tokens plus its own turn again, instead of the whole conversation.
-# A capture is first copied into the RAM cache's pinned pages, and the 32 MiB cap above makes it fail
-# (event=snapshot_capture_error what=std::bad_alloc, 2026-12-14, 23,723 tokens), so the tier needs a RAM budget
-# and a locked-memory limit that covers it. Those pages stay committed once used. The default user limit is
-# 8 MiB and only root raises it (a user@.service LimitMEMLOCK drop-in), so the tier is on only when the hard
-# limit allows FACTHHORIUM_CACHE_RAM_GIB (default 4) and FACTHHORIUM_CACHE_DISK is not off. _DIR and _GIB move
-# and size the disk side; its entries are evicted by LRU.
+CACHE_RAM_BYTES = 32 * 1024 * 1024  # with the disk tier off (FACTHHORIUM_CACHE_DISK=off): too small for a checkpoint
+# Super ROC's restart-safe continuation cache on disk (--cache-disk; its docs/KV-CACHE.md, "The disk tier").
+# Each prompt's end is checkpointed to disk (at least 2,048 tokens past the last one kept), so after an unload
+# (rati0's model_yield, a pause, the idle unload, a restart) the next turn restores the nearest checkpoint and
+# reads at most 2,048 tokens plus its own turn again instead of the whole conversation. It is also what rati0's
+# slot save/restore (h0t, pause, model_yield) stands on: server.py answers those for Qwen4 with a small marker
+# file and the disk tier holds the state. A capture first goes through the RAM cache, so the RAM budget must
+# not be the 32 MiB above (event=snapshot_capture_error what=std::bad_alloc, 2026-12-14); 0.5 GiB carries
+# checkpoints of any size (94,614 tokens = 812 MB, 2026-12-16). Its pages are committed at startup (472 MB)
+# and stay committed. The locked-memory limit does not matter: when it refuses Super ROC's extra long-term pin
+# the cache keeps its capacity (long_term_pinned_bytes=0, KV-CACHE.md "Flash-Next budgets"); measured with
+# the default 8 MiB limit. FACTHHORIUM_CACHE_DISK=off turns it off; _DIR, _GIB and FACTHHORIUM_CACHE_RAM_GIB
+# move and size it. Disk entries are evicted by LRU.
 CACHE_DISK_DIR = "~/.local/share/g0lden/cache"
-CACHE_DISK_GIB = 16
-CACHE_DISK_RAM_GIB = 4
+CACHE_DISK_GIB = 12
+CACHE_DISK_RAM_GIB = 0.5
 
 
 def _gib(environ, key, default):
@@ -115,7 +117,7 @@ def _gib(environ, key, default):
         return float(default)
 
 
-def cache_disk(environ, memlock_hard=None):
+def cache_disk(environ):
     """(host directory, disk bytes, RAM bytes) for --cache-disk, or (None, reason) when it stays off."""
     if environ.get("FACTHHORIUM_CACHE_DISK", "auto").lower() in ("off", "0", "false", "no"):
         return None, "off (FACTHHORIUM_CACHE_DISK)"
@@ -123,15 +125,11 @@ def cache_disk(environ, memlock_hard=None):
     ram = int(_gib(environ, "FACTHHORIUM_CACHE_RAM_GIB", CACHE_DISK_RAM_GIB) * 1024 ** 3)
     if disk <= 0 or ram <= 0:
         return None, "off (a zero budget)"
-    import resource
-    if memlock_hard is None:
-        memlock_hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)[1]
-    if memlock_hard != resource.RLIM_INFINITY and memlock_hard < ram:
-        return None, (f"off: the locked-memory limit is {memlock_hard // 1024} KiB and the snapshots need "
-                      f"{ram // 2**20} MiB (raise LimitMEMLOCK for the user, see README)")
     directory = Path(environ.get("FACTHHORIUM_CACHE_DISK_DIR", CACHE_DISK_DIR)).expanduser()
     directory.mkdir(parents=True, exist_ok=True)
-    return (directory, disk, ram), f"on: {directory}, {disk / 2**30:.0f} GiB disk, {ram / 2**30:.0f} GiB pinned RAM"
+    return (directory, disk, ram), f"on: {directory}, {disk / 2**30:.0f} GiB disk, {ram / 2**20:.0f} MiB RAM"
+
+
 CACHE_HEADROOM_MIB = 512
 
 
@@ -301,15 +299,15 @@ def engine_command(settings, model_id, port, environ):
                    if settings["draft_depth"] else ["--speculative", "off"])
     disk, why = cache_disk(environ)
     print(f"g0lden: Qwen4 disk cache {why}", file=sys.stderr, flush=True)
-    ram_bytes, disk_args, limits = CACHE_RAM_BYTES, [], []
+    ram_bytes, disk_args = CACHE_RAM_BYTES, []
     if disk:
         mounts += ["-v", f"{disk[0]}:/cache:rw"]
         disk_args = ["--cache-disk", "/cache", "--cache-disk-bytes", str(disk[1])]
-        ram_bytes, limits = disk[2], ["--ulimit", "memlock=-1:-1"]
+        ram_bytes = disk[2]
     return [
         podman, "run", "--rm", "--name", environ.get("FACTHHORIUM_SUPERROC_CONTAINER", CONTAINER),
         "--network", "host", "--device", "/dev/kfd", "--device", "/dev/dri", "--group-add", "keep-groups",
-        "--security-opt", "label=disable", *limits,
+        "--security-opt", "label=disable",
         "-v", f"{binary}:/opt/facthhorium/superroc:ro", *mounts,
         *[arg for key, value in engine_env.items() for arg in ("-e", f"{key}={value}")],
         image, "/opt/facthhorium/superroc", "serve", "llm",

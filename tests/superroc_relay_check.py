@@ -198,7 +198,9 @@ def settings_checks():
             check("command: Q8 KV switch", "FACTHHORIUM_KV_Q8=1" in command, True)
             check("command: v0.6 switches", all(f in command for f in (
                 "SUPERROC_RECIPE=family", "FACTHHORIUM_MTP_SAMPLED_LIVE=1", "FACTHHORIUM_IQ_F16=1",
-                "SUPERROC_FN_KQ_DENSE=0", "SUPERROC_FN_KQ_EXPERTS=0", "LFN_PREFILL_CHUNK=4096")), True)
+                "SUPERROC_FN_KQ_EXPERTS=0", "LFN_PREFILL_CHUNK=4096")), True)
+            check("command: v0.7 switch (dense projections on the F16 route)",
+                  "SUPERROC_FN_KQ_DENSE=1" in command, True)
             check("command: v0.6.1 switches (reply realignment, 200 MiB 8-way n-gram row cache)", all(f in command for f in (
                 "FACTHHORIUM_REALIGN_REPLY=1", "FACTHHORIUM_NGRAM_CACHE_MIB=200", "FACTHHORIUM_NGRAM_CACHE_WAYS=8",
                 "LFN_MTP_P_MIN=0.7")), True)

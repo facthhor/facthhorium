@@ -252,7 +252,11 @@ def engine_command(settings, model_id, port, environ):
         # K-quant routes off (not exact, and no faster on GSQ's i-quant experts).
         "SUPERROC_RECIPE": "family",
         "FACTHHORIUM_MTP_SAMPLED_LIVE": "1",
-        "SUPERROC_FN_KQ_DENSE": "0",
+        # v0.7 (2026-12-16, Super ROC 0.25): the patch puts GSQ's Q5_K and IQ4_XS dense projections on the F16
+        # matrix-core route too, so prompts read their dense layers there: +3.4% prefill at 32K/98K, wikitext
+        # paired +0.0002 +/- 0.0021 nats (FACTHHORIUM_KQ_DENSE_ALL=0 keeps Q5_K/IQ4_XS on the Q8_1 tiles). The
+        # routed K-quant route stays off (GSQ's experts take FACTHHORIUM_IQ_F16).
+        "SUPERROC_FN_KQ_DENSE": "1",
         "SUPERROC_FN_KQ_EXPERTS": "0",
         # v0.6.1 (2026-12-10): the model sometimes samples a split of its own text that the tokenizer does not make
         # (`<` `Carried` where re-tokenizing gives `<Car` `ried`); the client sends the reply back as text, so the

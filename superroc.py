@@ -76,7 +76,7 @@ MAX_CONTEXT = 1048576
 # (qwen4-gate/v06/ENGINE-SWEEP-1215.md).
 TESTED_CONTEXT = {
     ("gsq-iq3xxs", "q8"): 307200,
-    # rati0's default since 2026-12-15 (Hugo: "IQ3_XXS at 500k"): 512,000 FP4 tokens = a 3.83 GiB pool, 60 MiB more
+    # rati0's default since 2026-12-15 (chosen for IQ3_XXS at 500K): 512,000 FP4 tokens = a 3.83 GiB pool, 60 MiB more
     # than Q8 at 307,200. Through llama-swap with three sessions, needles 4/4 at 29K, 117K, 351K and 484K tokens;
     # with the pool full, 1.9 GiB of system memory stayed available (the desktop itself held 5-6 GiB).
     ("gsq-iq3xxs", "fp4"): 512000,

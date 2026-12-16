@@ -35,6 +35,8 @@ In v0.5.1, `FACTHHORIUM_MODEL=qwen4` serves Qwen4-35B-A3B on a second engine. `s
 - decodes each weight block of a dense K-quant projection (Q4_K, Q5_K, IQ4_XS) once for all the verify rows of a decode step, two output rows per wave (`mul_mat_vec_kq_dense_multi`, v0.7; `FACTHHORIUM_DENSE_MULTI=0` restores one pass per row); the arithmetic per output is unchanged;
 - runs the eight-row pieces of a batched Q8_0 projection as one launch with a 2-D grid (`qfn_mmq_q8_0_dense_vec_rows8_preq`, v0.7; `FACTHHORIUM_Q8_ROWS8=0` restores the loop), and lets the Q4_K, Q5_K, Q6_K and IQ4_XS prefill tiles zero non-finite outputs in their write-back, as Q8_0's already did, instead of in a separate pass;
 - teaches Super ROC's F16 dense GEMM (`superroc_kq_dense_f16`) Q5_K and IQ4_XS on the per-stage loop the routed i-quant experts use (64- or 128-token tiles), and sends them there when `SUPERROC_FN_KQ_DENSE=1` (v0.7; `FACTHHORIUM_KQ_DENSE_ALL=0` keeps them on the Q8_1 tiles);
+- frees a released session's KV address range and reserves it again at the same address once the session has unmapped all its pool pieces (v0.7; `FACTHHORIUM_KV_RECYCLE=0` keeps the range): on gfx1151 with ROCm 7.2, `hipMemRelease` keeps an unmapped piece's memory until its reservation is freed, so an evicted chat's rows stayed allocated while other chats mapped new ones;
+- prints host time per decode stage every 256 rounds with `FACTHHORIUM_HOST_TRACE=1` (diagnostic);
 - accepts the Unsloth chat template's hash as Qwen4's (it differs from the pinned template only inside the `{% generation %}` loss mask, so the rendered text is the same);
 - reads `FACTHHORIUM_CACHE_HEADROOM_MIB` for the text runner's snapshot headroom (4 GiB upstream, which left no cache at all on a 32 GB machine).
 

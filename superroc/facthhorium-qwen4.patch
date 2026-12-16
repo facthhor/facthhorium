@@ -958,7 +958,7 @@ index a48ae51..7c91bcb 100644
          0);
      add(ContinuationPart::kDraftRawKeys, 0,
 diff --git a/src/models/qwen38_flash_next/engine.cpp b/src/models/qwen38_flash_next/engine.cpp
-index bfd3831..de0e03f 100644
+index bfd3831..68ad152 100644
 --- a/src/models/qwen38_flash_next/engine.cpp
 +++ b/src/models/qwen38_flash_next/engine.cpp
 @@ -17,6 +17,7 @@
@@ -969,7 +969,60 @@ index bfd3831..de0e03f 100644
  #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
  #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
  #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-@@ -432,6 +433,11 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
+@@ -254,6 +255,52 @@ std::uint64_t SessionSnapshotHostBytes(std::uint32_t token_count,
+          std::uint64_t{vocab_size} * sizeof(float);
+ }
+ 
++// FACTHHORIUM_HOST_TRACE=1: host time per decode stage, summed and printed
++// every 256 rounds (verify sampling, draft fork/append, n-gram warm, MTP
++// forward incl. its wait, catch-up). Off: one predictable branch per stage.
++struct HostTrace {
++  enum Stage { kVerify, kFork, kWarm, kMtp, kCatchUp, kCount };
++  static bool On() {
++    static const bool on = [] {
++      const char* v = std::getenv("FACTHHORIUM_HOST_TRACE");
++      return v && v[0] == '1';
++    }();
++    return on;
++  }
++  double us[kCount] = {};
++  std::uint64_t n[kCount] = {};
++  std::uint64_t rounds = 0;
++  void Add(Stage s, std::chrono::steady_clock::time_point t0) {
++    us[s] += std::chrono::duration<double, std::micro>(
++                 std::chrono::steady_clock::now() - t0)
++                 .count();
++    ++n[s];
++  }
++  void Round() {
++    if (++rounds % 256 != 0) return;
++    static const char* kNames[kCount] = {"verify", "fork", "warm", "mtp",
++                                         "catchup"};
++    std::fprintf(stderr, "FACTHHORIUM_HOST rounds=%llu",
++                 static_cast<unsigned long long>(rounds));
++    for (int i = 0; i < kCount; ++i) {
++      std::fprintf(stderr, " %s=%.1fus/round(%.2f/round)", kNames[i],
++                   us[i] / 256.0, static_cast<double>(n[i]) / 256.0);
++      us[i] = 0;
++      n[i] = 0;
++    }
++    std::fprintf(stderr, "\n");
++  }
++};
++HostTrace g_host_trace;
++#define FH_T0() \
++  const auto fh_t0 = HostTrace::On() ? std::chrono::steady_clock::now() \
++                                     : std::chrono::steady_clock::time_point{}
++#define FH_ADD(stage, t0) \
++  do { if (HostTrace::On()) g_host_trace.Add(HostTrace::stage, t0); } while (0)
++#define FH_NOW() \
++  (HostTrace::On() ? std::chrono::steady_clock::now() \
++                   : std::chrono::steady_clock::time_point{})
++
+ }  // namespace
+ 
+ Model::~Model() = default;
+@@ -432,6 +479,11 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
      exec.max_logit_rows = static_cast<std::uint32_t>(
          std::min<std::uint64_t>(exec.max_batch, options.max_logit_rows));
    }
@@ -981,7 +1034,7 @@ index bfd3831..de0e03f 100644
    m->executor_ =
        rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
    if (!m->executor_) {
-@@ -569,8 +575,15 @@ std::size_t Model::ResidentBytes() const noexcept {
+@@ -569,8 +621,15 @@ std::size_t Model::ResidentBytes() const noexcept {
  
  std::size_t Model::SessionBytes(core::SessionMode mode,
                                  std::uint32_t context) const noexcept {
@@ -998,7 +1051,7 @@ index bfd3831..de0e03f 100644
                                          3 * sizeof(std::int32_t)) +
                      64
                : 0;
-@@ -1612,6 +1625,13 @@ bool Session::PrepareDecode(const DecodeRequest& request,
+@@ -1612,6 +1671,13 @@ bool Session::PrepareDecode(const DecodeRequest& request,
      return stop_at_eos && model_->IsStopToken(token);
    };
    rocm::Executor& exec = *model_->executor_;
@@ -1012,7 +1065,7 @@ index bfd3831..de0e03f 100644
    const std::size_t room = ContextSize() - tokens_.size();
    const std::size_t cap =
        std::min<std::size_t>({max_tokens, room, exec.max_speculative()});
-@@ -1641,8 +1661,17 @@ bool Session::PrepareDecode(const DecodeRequest& request,
+@@ -1641,8 +1707,17 @@ bool Session::PrepareDecode(const DecodeRequest& request,
    // Unplanned greedy cycles are priced at the requests decoding now. Sampled
    // ones keep the configured concurrency so a seeded request replays the same
    // widths, and a planned batch keeps the row its plan used.
@@ -1031,6 +1084,69 @@ index bfd3831..de0e03f 100644
            ? 0
            : occupancy;
    const std::size_t width =
+@@ -1764,17 +1839,20 @@ bool Session::PrepareDecode(const DecodeRequest& request,
+                           draft_vocab_.Fits(anchor, [&](std::int32_t token) {
+                             return model_->InDraftSubset(token);
+                           });
++  const auto fh_cu = FH_NOW();
+   if (!defer_head &&
+       !DraftCatchUp(anchor, true, error_msg,
+                     sampled || gate || dump ? &pending->candidates : nullptr,
+                     pending->draft_subset)) {
+     return false;
+   }
++  if (!defer_head) FH_ADD(kCatchUp, fh_cu);
+   pending->draft = draft_token_;
+   if (!defer_head) {
+     const float pchain = LfnMtpPChain();
+     float chain_p = 1.f;
+     while (pending->chain.size() < width) {
++      auto fh_fork = FH_NOW();
+       if (gate || dump) {
+         const float p = ForkDraftTopProbability(pending->candidates, 10);
+         chain_p *= p;
+@@ -1795,11 +1873,16 @@ bool Session::PrepareDecode(const DecodeRequest& request,
+         break;
+       }
+       if (AppendLookup(*pending, stop_at_eos)) {
++        FH_ADD(kFork, fh_fork);
+         break;
+       }
++      FH_ADD(kFork, fh_fork);
+       if (pending->chain.size() < width) {
++        const auto fh_w = FH_NOW();
+         exec.WarmVerifyRow(*session_, pending->chain);
++        FH_ADD(kWarm, fh_w);
+       }
++      const auto fh_m = FH_NOW();
+       if (pending->chain.size() < width &&
+           !exec.MtpForward(
+               *session_, std::span<const std::int32_t>(&pending->draft, 1), -1,
+@@ -1810,6 +1893,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
+               error_msg)) {
+         return false;
+       }
++      if (pending->chain.size() < width) FH_ADD(kMtp, fh_m);
+     }
+     // A step that proposed nothing is an ordinary decode. The catch-up above
+     // already advanced the draft block through the anchor, which is what the
+@@ -1895,6 +1979,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
+     }
+     cpu_rows = true;
+   }
++  const auto fh_v = FH_NOW();
+   while (keep < k) {
+     if (gpu_greedy && !cpu_rows) {
+       const auto& prediction = greedy[keep - 1];
+@@ -1965,6 +2050,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
+     }
+     ++keep;
+   }
++  FH_ADD(kVerify, fh_v);
++  if (HostTrace::On()) g_host_trace.Round();
+   // Set before the call: a failure inside Rollback can leave the row copy
+   // and the restore queued, and every later reader must still wait.
+   if (device_frontier && !cpu_rows)
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/batch.cpp b/src/models/qwen38_flash_next/kernels/rocm/batch.cpp
 index cb64f02..35b593c 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/batch.cpp
@@ -1333,7 +1449,7 @@ index 15fd254..0db5c69 100644
        }
      }
 diff --git a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
-index cd07231..913fdc8 100644
+index cd07231..8f6068c 100644
 --- a/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
 +++ b/src/models/qwen38_flash_next/kernels/rocm/executor.cpp
 @@ -141,6 +141,42 @@ bool KqDense() {
@@ -1413,7 +1529,7 @@ index cd07231..913fdc8 100644
  
  bool IsFp4(GgmlType t) {
    return t == GgmlType::kQ4_0_ROCMFP4 || t == GgmlType::kQ4_0_ROCMFP4_FAST;
-@@ -600,7 +656,133 @@ void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
+@@ -600,7 +656,170 @@ void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
  
  }  // namespace
  
@@ -1482,6 +1598,43 @@ index cd07231..913fdc8 100644
 +  region.pieces.clear();
 +  return held;
 +}
++
++/// FACTHHORIUM (12-16): on gfx1151 (ROCm 7.2) hipMemRelease does not hand an
++/// unmapped piece's memory back; only freeing the whole address reservation
++/// does (re-mapping into the same range reuses it). Each session has its own
++/// range, so rows one chat freed (an evicted idle chat) stayed allocated while
++/// another chat mapped new ones: with three chats the pool's "shared" budget
++/// could hold up to three high-water marks. After a session releases all its
++/// rows, this frees the empty range and reserves it again at the same address
++/// (the session's KV pointers and captured graphs hold that address).
++/// FACTHHORIUM_KV_RECYCLE=0 keeps the range. False only when the range could
++/// not be reserved again at its address: region.base then names unreserved
++/// space, and mapping rows there fails cleanly instead of growing the pool.
++bool RecyclePoolRegion(Session::PoolRegion& region) noexcept {
++  static const bool on = [] {
++    const char* v = std::getenv("FACTHHORIUM_KV_RECYCLE");
++    return !(v && v[0] == '0');
++  }();
++  if (!on || region.base == nullptr || !region.pieces.empty())
++    return true;
++  void* const want = region.base;
++  if (hipMemAddressFree(want, region.reserved) != hipSuccess)
++    return true;  // still reserved: nothing changed
++  for (int attempt = 0; attempt < 3; ++attempt) {
++    void* again = nullptr;
++    if (hipMemAddressReserve(&again, region.reserved, KvPool::kPiece, want,
++                             0) != hipSuccess)
++      continue;
++    if (again == want)
++      return true;
++    (void)hipMemAddressFree(again, region.reserved);
++  }
++  std::fprintf(stderr,
++               "FACTHHORIUM_KV_SHARED: could not reserve a released session's "
++               "KV range again at %p; that session cannot grow until restart\n",
++               want);
++  return false;
++}
 +}  // namespace
 +
  namespace {
@@ -1547,7 +1700,7 @@ index cd07231..913fdc8 100644
  constexpr std::uint64_t kSnapshotReuseBytes = 8ULL << 20;
  // Device memory kept free beyond the executor's own lazy scratch, for the
  // runtime and driver. Snapshot storage never grows into it.
-@@ -660,6 +842,7 @@ public:
+@@ -660,6 +879,7 @@ public:
      if (spare_bytes_ != bytes) {
        for (void* spare : spares_)
          (void)hipFree(spare);
@@ -1555,7 +1708,7 @@ index cd07231..913fdc8 100644
        spares_.clear();
        spare_bytes_ = bytes;
      }
-@@ -667,6 +850,8 @@ public:
+@@ -667,6 +887,8 @@ public:
        return Own(Commit(bytes), bytes);
      void* data = spares_.back();
      spares_.pop_back();
@@ -1564,7 +1717,7 @@ index cd07231..913fdc8 100644
      return Own(data, bytes);
    }
    /// Bytes the spare blocks may hold, for scratch accounting.
-@@ -682,7 +867,38 @@ public:
+@@ -682,7 +904,38 @@ public:
      std::size_t total = 0;
      if (hipMemGetInfo(&free, &total) != hipSuccess)
        return false;
@@ -1604,7 +1757,7 @@ index cd07231..913fdc8 100644
    }
    /// A transfer on a stream of its own, reused across transfers: creating a
    /// stream can stall for milliseconds, and a shared stream would make a
-@@ -724,6 +940,10 @@ private:
+@@ -724,6 +977,10 @@ private:
        (void)hipStreamSynchronize(stream_);
        CheckStatus(ready, "snapshot allocation ready");
      }
@@ -1615,7 +1768,7 @@ index cd07231..913fdc8 100644
      return data;
    }
    std::shared_ptr<void> Own(void* data, std::uint64_t bytes) {
-@@ -733,8 +953,10 @@ private:
+@@ -733,8 +990,10 @@ private:
    }
    void Release(void* pointer, std::uint64_t bytes) {
      std::lock_guard lock(mutex_);
@@ -1626,7 +1779,7 @@ index cd07231..913fdc8 100644
        return;
      }
      // In ROCm, hipFree recognizes pool allocations and bypasses SyncAllStreams.
-@@ -743,6 +965,20 @@ private:
+@@ -743,6 +1002,20 @@ private:
      // Keep physical memory bounded by retained checkpoints and the spares,
      // including when their source session has already been destroyed.
      (void)hipStreamSynchronize(stream_);
@@ -1647,7 +1800,7 @@ index cd07231..913fdc8 100644
    }
    std::uint64_t reserve_;
    std::mutex mutex_;
-@@ -1113,6 +1349,17 @@ Session::~Session() {
+@@ -1113,6 +1386,17 @@ Session::~Session() {
    for (void* p : allocations_) {
      (void)hipFree(p);
    }
@@ -1665,7 +1818,7 @@ index cd07231..913fdc8 100644
  }
  
  void Session::RestoreVisionLayout(const qwen::vision::RopeLayout& layout,
-@@ -1724,6 +1971,33 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
+@@ -1724,6 +2008,33 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
    if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
      return nullptr;
    }
@@ -1699,7 +1852,7 @@ index cd07231..913fdc8 100644
    if (!Check(hipEventCreateWithFlags(&e->counts_ready_, hipEventDisableTiming),
               "expert counts event", error_msg)) {
      return nullptr;
-@@ -2153,6 +2427,32 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -2153,6 +2464,32 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
    s->attention_.resize(c.num_layers);
    auto& a = s->allocations_;
    const std::size_t kv_row = c.AttentionKvDim();
@@ -1732,7 +1885,7 @@ index cd07231..913fdc8 100644
    const std::size_t conv_elems =
        static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
    const std::size_t state_elems = static_cast<std::size_t>(c.ssm_num_v_heads) *
-@@ -2165,20 +2465,13 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -2165,20 +2502,13 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
        l.state = Alloc<float>(a, state_elems, error_msg, &s->allocated_bytes_);
      } else {
        auto& at = s->attention_[il];
@@ -1757,7 +1910,7 @@ index cd07231..913fdc8 100644
      }
    }
    if (c.ple_layer >= 0) {
-@@ -2191,18 +2484,12 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -2191,18 +2521,12 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
      s->mtp_.target_hidden = Alloc<float>(
          a, static_cast<std::size_t>(options_.max_speculative) * c.HcDim(),
          error_msg, &s->allocated_bytes_);
@@ -1779,7 +1932,7 @@ index cd07231..913fdc8 100644
      s->mtp_.h = Alloc<float>(a, c.HcDim(), error_msg, &s->allocated_bytes_);
      if (!model_->draft_output().empty()) {
        s->mtp_.draft_rows = Alloc<std::uint8_t>(
-@@ -2217,6 +2504,21 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
+@@ -2217,6 +2541,21 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
        return nullptr;
      }
    }
@@ -1801,7 +1954,7 @@ index cd07231..913fdc8 100644
    // The zero fills above run on the null stream; nothing may read the new
    // buffers until they have landed.
    if (!Check(hipDeviceSynchronize(), "session init", error_msg)) {
-@@ -2368,8 +2670,15 @@ std::size_t Executor::SessionBytes(
+@@ -2368,8 +2707,15 @@ std::size_t Executor::SessionBytes(
        std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
    const std::size_t ple =
        c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
@@ -1818,7 +1971,7 @@ index cd07231..913fdc8 100644
    const std::size_t index =
        std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
            c.indexer_head_dim * sizeof(float) +
-@@ -2399,6 +2708,157 @@ std::size_t Executor::SessionBytes(
+@@ -2399,6 +2745,159 @@ std::size_t Executor::SessionBytes(
                : 0);
  }
  
@@ -1946,6 +2099,8 @@ index cd07231..913fdc8 100644
 +  std::size_t freed = 0;
 +  for (auto& region : session.pool_regions_)
 +    freed += UnmapPoolRegion(region);
++  for (auto& region : session.pool_regions_)
++    (void)RecyclePoolRegion(region);
 +  const std::lock_guard lock(session.pool_->mutex);
 +  session.pool_->used -= freed;
 +  Totals().kv_used = session.pool_->used * KvPool::kPiece;
@@ -1976,7 +2131,7 @@ index cd07231..913fdc8 100644
  std::size_t Executor::DeferredScratchBytes() const {
    const auto& c = config();
    std::size_t bytes = batch_logits_ == nullptr
-@@ -2546,7 +3006,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
+@@ -2546,7 +3045,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
      }
      return true;
    }
@@ -1985,7 +2140,7 @@ index cd07231..913fdc8 100644
        w.experts == 1 && w.cols == q.k && q.n > 0 && q.n <= kVecBatch &&
        w.cols % 256 == 0) {
      if (qfn_mmq_kquant_dense_vec_preq(static_cast<int>(w.type), w.data, q.data,
-@@ -2898,7 +3358,18 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
+@@ -2898,7 +3397,18 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
      return true;
    }
    // Stock K-quant dense projections on wide batches (SUPERROC_FN_KQ_DENSE).
@@ -2005,7 +2160,7 @@ index cd07231..913fdc8 100644
        w.experts == 1 && MatrixRows(n_tokens) && n_tokens >= 16 &&
        n_tokens <= options_.max_batch && w.cols <= model_->max_half_cols() &&
        superroc_kq_routed_supported(static_cast<int>(w.type), 64, w.rows,
-@@ -2924,8 +3395,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
+@@ -2924,8 +3434,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
    }
    // Qwen4 Q4_K_M dense Q4_K/Q5_K projections: the vendored mmvq kernel on
    // narrow batches, mmq tiles on wide ones.
@@ -2015,7 +2170,7 @@ index cd07231..913fdc8 100644
      if (n_tokens == 0) {
        return true;
      }
-@@ -3626,6 +4096,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
+@@ -3626,6 +4135,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
        case GgmlType::kQ6_K:  // Qwen4 Q4_K_M down experts
          rc = qfn_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
@@ -2026,7 +2181,7 @@ index cd07231..913fdc8 100644
        case GgmlType::kQ5_1:
          rc = qfn_mmq_q5_1_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
-@@ -3633,6 +4107,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
+@@ -3633,6 +4146,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
          rc = qfn_mmq_q8_0_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
          break;
        default:
@@ -2037,7 +2192,7 @@ index cd07231..913fdc8 100644
          break;
      }
    }
-@@ -3649,9 +4127,17 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
+@@ -3649,9 +4166,17 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                              std::string* error_msg) const {
    const bool same_shape = a.type == b.type && a.rows == b.rows &&
                            a.cols == b.cols && a.experts == b.experts;
@@ -2056,7 +2211,7 @@ index cd07231..913fdc8 100644
      // The shared expert quantized the same rows (or their producer did).
      const void* ready = ReadyQ8(x, n_tokens, a.cols);
      if ((ready != nullptr
-@@ -4547,6 +5033,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
+@@ -4547,6 +5072,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
          !projections_ready && n_tokens >= kWidePrefillRows &&
          n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
          !FnInt4Applies(l.attn_qkv, n_tokens) && l.attn_qkv.rows == 13312 &&
@@ -2064,7 +2219,7 @@ index cd07231..913fdc8 100644
          l.attn_qkv.cols == 2560 && c.num_heads == 24 && c.num_kv_heads == 2 &&
          c.head_dim == 256 && c.rotary_dim == 64;
      if (fused_projection) {
-@@ -4928,6 +5415,134 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
+@@ -4928,6 +5454,134 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
  }
  
  bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
@@ -2199,7 +2354,7 @@ index cd07231..913fdc8 100644
    const Config& c = config();
    // FP4 (100/101) needs no superblock multiple, just k % 64. The test
    // mirrors the MoeExperts fp4_f16 computation (fp4_all plus row gates).
-@@ -5171,6 +5786,11 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+@@ -5171,6 +5825,11 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
      // Large batches pair the gate/up projections and apply SwiGLU without
      // materializing the gate. Smaller buckets favor separate projections.
      auto* up_half = reinterpret_cast<__half*>(s_.up_e);
@@ -2211,7 +2366,7 @@ index cd07231..913fdc8 100644
      WeightType gate_type = WeightType::kQ4_K;
      if (l.ffn_gate_exps.type == GgmlType::kQ5_K) {
        gate_type = WeightType::kQ5_K;
-@@ -5180,7 +5800,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+@@ -5180,7 +5839,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
        gate_type = WeightType::kQ4_0_ROCMFP4_FAST;
      }
      const bool gated_ok =
@@ -2221,7 +2376,7 @@ index cd07231..913fdc8 100644
              ? RoutedMappedGatedF16Gemm(
                    l.ffn_gate_exps.data, l.ffn_up_exps.data, gate_type, x_half,
                    s_.routed_tiles + routed_pair_offset_, routed_pair_blocks_,
-@@ -5205,7 +5826,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+@@ -5205,7 +5865,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                               routed_tile_rows_, s_.routed_bounds, s_.rows_token,
                               s_.rows_slot, s_.gate_e, nullptr, up_half,
                               c.expert_ff, c.hidden_size, stream_,
@@ -2230,7 +2385,7 @@ index cd07231..913fdc8 100644
      if (!gated_ok) {
        AssignError(error_msg, "routed F16 gate/up GEMM failed");
        return false;
-@@ -5225,7 +5846,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+@@ -5225,7 +5885,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
      const bool wide_down = routed_64_tiles_ != 0;
      // The down projection's rows are F16 too: the epilogue reads half the
      // bytes of the largest routed intermediate.
@@ -2241,7 +2396,7 @@ index cd07231..913fdc8 100644
        // Stock K-quant down experts (SUPERROC_FN_KQ_EXPERTS): the same tile
        // map and rows as the F16 route below.
        static bool said = false;
-@@ -5300,6 +5923,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+@@ -5300,6 +5962,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
        AssignError(error_msg, "routed F16 down GEMM failed");
        return false;
      }
@@ -2252,7 +2407,7 @@ index cd07231..913fdc8 100644
    } else {
      if (!GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, s_.ids, s_.gate_e,
                        n_tokens, used, error_msg)) {
-@@ -5692,6 +6319,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
+@@ -5692,6 +6358,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
      AssignError(error_msg, "session context is full");
      return false;
    }
@@ -2262,7 +2417,7 @@ index cd07231..913fdc8 100644
    for (auto t : tokens) {
      if (t < 0 || static_cast<std::uint32_t>(t) >= c.vocab_size) {
        AssignError(error_msg, "token out of range");
-@@ -5917,7 +6547,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
+@@ -5917,7 +6586,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                 "token upload", error_msg)) {
        return false;
      }
@@ -2271,7 +2426,7 @@ index cd07231..913fdc8 100644
                  s_.tokens, s_.res, n, c.hidden_size, c.hc_count, stream_);
      session.vision_input_.Inject(s_.res, start_pos, n, c.hidden_size,
                                   c.hc_count, stream_);
-@@ -6290,7 +6920,11 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
+@@ -6290,7 +6959,11 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
    h.full_attention_interval = c.full_attention_interval;
    h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();
    h.state_elems = c.ssm_num_v_heads * c.ssm_head_dim * c.ssm_head_dim;
@@ -2284,7 +2439,7 @@ index cd07231..913fdc8 100644
    h.indexer_head_dim = c.indexer_head_dim;
    h.compress_ratio = c.compress_ratio;
    h.hc_dim = c.HcDim();
-@@ -6695,6 +7329,10 @@ bool Executor::RestoreSnapshot(Session& session,
+@@ -6695,6 +7368,10 @@ bool Executor::RestoreSnapshot(Session& session,
    }
    if (layout.images.empty())
      session.ConfigureVision(nullptr, nullptr, stream_);
@@ -2295,7 +2450,7 @@ index cd07231..913fdc8 100644
    // The session's queued work targets buffers the copies overwrite.
    if (!Check(hipStreamSynchronize(stream_), "restore drain", error_msg)) {
      return false;
-@@ -7107,6 +7745,8 @@ bool Executor::MtpForward(Session& session,
+@@ -7107,6 +7784,8 @@ bool Executor::MtpForward(Session& session,
      AssignError(error_msg, "MTP context is full");
      return false;
    }
@@ -2304,7 +2459,7 @@ index cd07231..913fdc8 100644
    if (session.continuation_hooks_)
      session.continuation_hooks_->BeforeWrite(
          true, pos, pos + n, session.mtp_.blocks,
-@@ -7209,7 +7849,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
+@@ -7209,7 +7888,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
    }
    EmbedTokens(model_->mtp_token_embd().empty() ? model_->token_embd().data
                                                 : model_->mtp_token_embd().data,
@@ -2313,7 +2468,7 @@ index cd07231..913fdc8 100644
                              ? model_->token_embd().type
                              : model_->mtp_token_embd().type),
                s_.tokens, s_.mtp_embd, n, c.hidden_size, 1, stream_);
-@@ -7463,6 +8103,31 @@ std::size_t DevBytes(const DeviceTensor& t) {
+@@ -7463,6 +8142,31 @@ std::size_t DevBytes(const DeviceTensor& t) {
      case GgmlType::kQ6_K:
        row = static_cast<std::size_t>(t.cols / 256) * 210;
        break;

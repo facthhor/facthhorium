@@ -1,6 +1,8 @@
 # g0lden
 
-g0lden (named Facthhorium until v0.6.2) runs Inkling 2 Mini on AMD GPUs with Loom, and Qwen4-35B-A3B with a patched Super ROC. It was tested on the Radeon 8060S (gfx1151).
+g0lden (named Facthhorium until v0.6.2) runs Inkling 2 Mini on AMD GPUs with Loom, Qwen4-35B-A3B with a patched Super ROC, and Muse Glimmer 1.5 30B with a patched llama.cpp. It was tested on the Radeon 8060S (gfx1151).
+
+v0.7.1 (unreleased): Muse Glimmer 1.5 support (`serve-muse.sh`, `muse/`; see [Muse Glimmer 1.5 on llama.cpp](#muse-glimmer-15-on-llamacpp)). Meta's official INT4 weights run as W4A8 on the GPU's int8 matrix cores, with the DFlash2 drafter, vision and a 524,288-token context in about 22.9 GB, and the global-layer KV cache in the INT4 format the model was trained with.
 
 v0.7.1 (unreleased): rati0's h0t, pause and model_yield work on Qwen4 again. The launcher turns Super ROC's disk tier on by default (12 GiB under `~/.local/share/g0lden/cache`, 0.5 GiB of RAM); it never needed a raised locked-memory limit, the 32 MiB RAM budget was what made captures fail. A slot save is answered with a small marker file in rati0's slot folder and the disk tier holds the state: after an unload or a restart the next turn restores the nearest checkpoint (94,633 tokens: 2.4 s instead of 54 s). The patch adds llama-server's `/tokenize` and `/apply-template` and lets `/completion` take token ids, `n_predict` 0 and `stream`, which is what h0t bakes a head with; a 23,182-token head came back in 0.96 s after an unload. Details in `verification/v0.7.1.md`.
 
@@ -232,6 +234,28 @@ Measured on 2026-12-07 (GSQ, Q8 KV, MTP depth 2, vision on; details in `verifica
 Three and four sessions share the pool the same way (`FACTHHORIUM_SESSIONS=3` or `4`, measured 2026-12-07 on the same 327,680 pool). Each session beyond two costs about 0.15-0.3 GiB of system memory, which is not part of the pool; with three, about 3.85 GiB would stay free with the pool full (two sessions left 4.1 GiB). With one or two chats running, three sessions decoded as fast as two (alternating rounds, within 1.4%). Chats decoding at the same time share about 90-97 tokens/s: 70-72 alone, 44-45 each for two, 31-33 for three, 21-25 for four. Prefill does not overlap: two prompts read together take as long as one after the other. In an orchestrator test with three sessions, an 89,673-token chat (4/4 facts) waited while two ~22,000-token chats ran together (38-42 tokens/s each), then went on with 24 tokens to read.
 
 Retrieval found all 4 facts at 230,469 tokens and again after the chat grew to 284,212, with a second chat holding 18,566 tokens. On a 65,536-token pool, idle chats were evicted four times as others grew (a chat asked again after its eviction gave the same answer), two new 36K prompts sent together ended with one answered and one refused with `kv_pool_full`, and the server kept serving.
+
+## Muse Glimmer 1.5 on llama.cpp
+
+`serve-muse.sh PORT` serves Meta's Muse Glimmer 1.5 30B from Meta's GGUF release (`meta-models/Muse-Glimmer-1.5-30B-GGUF` on Hugging Face: the INT4 target as Q4_K, whose scales are exactly Meta's INT4 groups of 256, the DFlash2 drafter and the vision projector, in `G0LDEN_MUSE_MODELS`, by default `~/.local/share/ai-workspace/models/muse-glimmer-1.5`) on llama.cpp with `muse/llama.cpp-muse.patch`, in the Super ROC runtime container. `muse/build.sh` clones ggml-org/llama.cpp at the pinned commit (e922afc6e), applies the patch, builds it for gfx1151 and installs it into `~/.local/opt/llama.cpp-muse` (`MUSE_ENGINE`). The patch:
+
+- runs the INT4 weights as W4A8: repacked at load into an int4 tile layout, with activations quantized per token to int8 and int8 WMMA (a register-prefetch kernel for up to 32 rows, which covers decode and the 16-token speculative verify, and an LDS GEMM for prompts). `G0LDEN_W4A8=0` turns it off.
+- adds flash attention for the verify step on the 13 global layers (GQA 16, head dim 128) that reads f16 or q4_1 K/V directly. Stock llama.cpp converts a quantized cache to f16 on every call. `G0LDEN_FA=0` turns it off.
+- keeps the 39 sliding-window layers' KV in f16 while `-ctk`/`-ctv` set the global layers, as the model card specifies (INT4 asymmetric groups of 32 for global KV, which is q4_1; FP16 for local KV). `G0LDEN_KV_SWA=same` uses `-ctk`/`-ctv` for both.
+
+The launcher's defaults (`G0LDEN_MUSE_*`): 524,288 tokens of context, q4_1 global KV, 15 draft tokens per round, 512-token micro-batches, a 1 GiB prompt RAM cache and 4 context checkpoints (llama.cpp's defaults are 8 GiB and 32, each checkpoint about 100 MB of sliding-window KV, which pushed a 32 GB machine into swap). It copies each run's header and timing lines into `llama-server.log`, where rati0's speed card reads them.
+
+Measured at 45 W:
+
+| | |
+|---|---|
+| 16-token verify, 0 / 32K / 128K context | 214 / 187 / 150 tokens/s (stock llama.cpp with an f16 cache: 204 / 176 / 126) |
+| Speculative decode, temperature 1, five prompts, three runs each | 49.9 tokens/s mean (37.6-81.0 by prompt) |
+| Prompt reading | about 430 tokens/s on short prompts, about 280 averaged over a 100K prompt |
+| Wikitext perplexity, f16 vs q4_1 global KV | 4.586-4.597 in every combination (within noise) |
+| Memory with the model loaded | 22.9 GB at 524,288 tokens; 23.7 GB at 655,360; 26.1 GB at 1M |
+
+Slot save and restore carry the drafter state and the context checkpoints, so rati0's h0t, pause and model_yield work: after a save, an unload, a reload and a restore, the next turn read 14 tokens, also when it dropped a 2,500-token answer that had been cut off.
 
 ## LoRA adapters
 

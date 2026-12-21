@@ -17,6 +17,8 @@ image=${G0LDEN_MUSE_IMAGE:-localhost/facthhorium-superroc:rocm7.2.4}
 ctx=${G0LDEN_MUSE_CONTEXT:-524288}
 kv=${G0LDEN_MUSE_KV:-q4_1}
 draft=${G0LDEN_MUSE_DRAFT:-15}
+# probabilistic = sample the draft and verify by rejection: same output distribution, more accepted tokens at temperature > 0
+draft_sampling=${G0LDEN_MUSE_DRAFT_SAMPLING:-probabilistic}
 ubatch=${G0LDEN_MUSE_UBATCH:-512}
 cache_ram=${G0LDEN_MUSE_CACHE_RAM:-1024}
 checkpoints=${G0LDEN_MUSE_CHECKPOINTS:-4}
@@ -25,8 +27,8 @@ podman=$(command -v podman)
 "$podman" rm --force --time 5 "$name" >/dev/null 2>&1 || true
 log="$logs/muse-glimmer-15.log"
 [[ -f $log ]] && mv -f "$log" "$log.prev"
-printf '\n===== %s  start: -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -c %s =====\n===== engine=g0lden-muse@w4a8 drafter=dflash2 · note: Muse Glimmer 1.5 on llama.cpp-muse, KV %s global / f16 SWA, draft %s, vision on =====\n' \
-  "$(date --iso-8601=seconds)" "$ctx" "$kv" "$draft" >>"$logs/llama-server.log"
+printf '\n===== %s  start: -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -c %s =====\n===== engine=g0lden-muse@w4a8 drafter=dflash2 · note: Muse Glimmer 1.5 on llama.cpp-muse, KV %s global / f16 SWA, draft %s %s, vision on =====\n' \
+  "$(date --iso-8601=seconds)" "$ctx" "$kv" "$draft" "$draft_sampling" >>"$logs/llama-server.log"
 trap '"$podman" stop --time 10 "$name" >/dev/null 2>&1' TERM INT HUP
 "$podman" run --rm --name "$name" --network host --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --security-opt label=disable \
@@ -35,7 +37,7 @@ trap '"$podman" stop --time 10 "$name" >/dev/null 2>&1' TERM INT HUP
   "$image" /opt/g0lden/engine/bin/llama-server \
   --host 127.0.0.1 --port "$port" \
   -m /models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
-  -md /models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --spec-type draft-dflash2 --spec-draft-n-max "$draft" -ngld 99 \
+  -md /models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --spec-type draft-dflash2 --spec-draft-n-max "$draft" --spec-draft-sampling "$draft_sampling" -ngld 99 \
   --mmproj /models/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
   -ngl 99 -fa on -c "$ctx" -ctk "$kv" -ctv "$kv" -np 1 -b 2048 -ub "$ubatch" \
   --jinja --temp 1.0 --top-p 0.95 --top-k 64 --min-p 0 \

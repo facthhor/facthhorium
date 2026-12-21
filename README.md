@@ -2,6 +2,8 @@
 
 g0lden (named Facthhorium until v0.6.2) runs Inkling 2 Mini on AMD GPUs with Loom, Qwen4-35B-A3B with a patched Super ROC, and Muse Glimmer 1.5 30B with a patched llama.cpp. It was tested on the Radeon 8060S (gfx1151).
 
+v0.8.0 (unreleased): faster Muse Glimmer 1.5. At 45 W and temperature 1.0, eight prompts average 58.9 tok/s (v0.7.1: 49.6); with 30K tokens of context, decode goes from about 30 to 34 tok/s and prefill from about 350 to 390 tok/s. See [verification/v0.8.0.md](verification/v0.8.0.md).
+
 v0.7.1 (unreleased): Muse Glimmer 1.5 support (`serve-muse.sh`, `muse/`; see [Muse Glimmer 1.5 on llama.cpp](#muse-glimmer-15-on-llamacpp)). Meta's official INT4 weights run as W4A8 on the GPU's int8 matrix cores, with the DFlash2 drafter, vision and a 524,288-token context in about 22.9 GB, and the global-layer KV cache in the INT4 format the model was trained with.
 
 v0.7.1 (unreleased): rati0's h0t, pause and model_yield work on Qwen4 again. The launcher turns Super ROC's disk tier on by default (12 GiB under `~/.local/share/g0lden/cache`, 0.5 GiB of RAM); it never needed a raised locked-memory limit, the 32 MiB RAM budget was what made captures fail. A slot save is answered with a small marker file in rati0's slot folder and the disk tier holds the state: after an unload or a restart the next turn restores the nearest checkpoint (94,633 tokens: 2.4 s instead of 54 s). The patch adds llama-server's `/tokenize` and `/apply-template` and lets `/completion` take token ids, `n_predict` 0 and `stream`, which is what h0t bakes a head with; a 23,182-token head came back in 0.96 s after an unload. Details in `verification/v0.7.1.md`.
@@ -242,6 +244,9 @@ Retrieval found all 4 facts at 230,469 tokens and again after the chat grew to 2
 - runs the INT4 weights as W4A8: repacked at load into an int4 tile layout, with activations quantized per token to int8 and int8 WMMA (a register-prefetch kernel for up to 32 rows, which covers decode and the 16-token speculative verify, and an LDS GEMM for prompts). `G0LDEN_W4A8=0` turns it off.
 - adds flash attention for the verify step on the 13 global layers (GQA 16, head dim 128) that reads f16 or q4_1 K/V directly. Stock llama.cpp converts a quantized cache to f16 on every call. `G0LDEN_FA=0` turns it off.
 - keeps the 39 sliding-window layers' KV in f16 while `-ctk`/`-ctv` set the global layers, as the model card specifies (INT4 asymmetric groups of 32 for global KV, which is q4_1; FP16 for local KV). `G0LDEN_KV_SWA=same` uses `-ctk`/`-ctv` for both.
+- runs products that share an input as one kernel (`G0LDEN_GROUP=0`), lets the norm, SwiGLU and attention-gate kernels write the int8 activations of the product behind them (`G0LDEN_FUSE=0`), quantizes the drafter's BF16 convolution projections to INT4 at load (`G0LDEN_CONV_W4=0`), and uses its flash attention for prompts too (`G0LDEN_FA_MAX`, 2048 query tokens). The values in brackets turn each one off.
+- samples the draft at 0.9x the temperature within a 0.95 nucleus. With `--spec-draft-sampling probabilistic` (the launcher's default, `G0LDEN_MUSE_DRAFT_SAMPLING=greedy` for the old way) drafts are verified by rejection sampling, which keeps the target's output distribution.
+- blocks instead of spinning while it waits for an integrated GPU (`G0LDEN_WAIT=spin|yield|block|auto`).
 
 The launcher's defaults (`G0LDEN_MUSE_*`): 524,288 tokens of context, q4_1 global KV, 15 draft tokens per round, 512-token micro-batches, a 1 GiB prompt RAM cache and 4 context checkpoints (llama.cpp's defaults are 8 GiB and 32, each checkpoint about 100 MB of sliding-window KV, which pushed a 32 GB machine into swap). It copies each run's header and timing lines into `llama-server.log`, where rati0's speed card reads them.
 

@@ -2,7 +2,7 @@
 
 g0lden (named Facthhorium until v0.6.2) runs Inkling 2 Mini on AMD GPUs with Loom, Qwen4-35B-A3B with a patched Super ROC, and Muse Glimmer 1.5 30B with a patched llama.cpp. It was tested on the Radeon 8060S (gfx1151).
 
-v0.8.0 (unreleased): faster Muse Glimmer 1.5. At 45 W and temperature 1.0, eight prompts average 58.9 tok/s (v0.7.1: 49.6); with 30K tokens of context, decode goes from about 30 to 34 tok/s and prefill from about 350 to 390 tok/s. See [verification/v0.8.0.md](verification/v0.8.0.md).
+v0.8.0 (unreleased): faster Muse Glimmer 1.5. At 45 W and temperature 1.0, eight prompts average 58.9 tok/s (v0.7.1: 49.6); with 30K tokens of context, decode goes from about 30 to 34 tok/s and prefill from about 350 to 390 tok/s. See [verification/v0.8.0.md](verification/v0.8.0.md). [DENSE-MODELS.md](DENSE-MODELS.md) collects every optimization, what it gained, what failed, and how to port them to the next dense model.
 
 v0.7.1 (unreleased): Muse Glimmer 1.5 support (`serve-muse.sh`, `muse/`; see [Muse Glimmer 1.5 on llama.cpp](#muse-glimmer-15-on-llamacpp)). Meta's official INT4 weights run as W4A8 on the GPU's int8 matrix cores, with the DFlash2 drafter, vision and a 524,288-token context in about 22.9 GB, and the global-layer KV cache in the INT4 format the model was trained with.
 

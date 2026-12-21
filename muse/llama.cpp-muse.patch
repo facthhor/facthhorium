@@ -365,10 +365,10 @@ index 000000000..72c446e98
 +}
 diff --git a/ggml/src/ggml-cuda/g0-w4a8-kernels.cuh b/ggml/src/ggml-cuda/g0-w4a8-kernels.cuh
 new file mode 100644
-index 000000000..0f03948d3
+index 000000000..8b8287e28
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g0-w4a8-kernels.cuh
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,642 @@
 +#pragma once
 +// g0lden W4A8 device code (RDNA3 iu8 WMMA), standalone (HIP runtime only) so benches can include it.
 +//
@@ -902,23 +902,134 @@ index 000000000..0f03948d3
 +    for (int s = 0; s < splits; ++s) acc += part[((int64_t) s * n_pad + n) * M_part + m];
 +    dst[(int64_t) n * dst_stride + m] = acc;
 +}
++
++// Shortlisted head: coarse scores [n][M] -> at most G0_SL_CAP candidates per token -> exact scores -> top k.
++// The threshold comes from a histogram over the float bits of the positive scores (32 bins per octave, 2^-6 .. 2^14).
++#define G0_SL_CAP    320
++#define G0_SL_BINS   640
++#define G0_SL_CHUNKS 16
++static __device__ __forceinline__ int g0_sl_bin(float x) {
++    return min(G0_SL_BINS - 1, (int) ((__float_as_uint(x) - 0x3C800000u) >> 18));  // x >= 2^-6
++}
++
++// grid (G0_SL_CHUNKS, N), block 256
++static __global__ void g0_sl_hist(const float * __restrict__ score, int M, int * __restrict__ hist) {
++    __shared__ int h[G0_SL_BINS];
++    const int per = (M + G0_SL_CHUNKS - 1) / G0_SL_CHUNKS, a = blockIdx.x * per, b = min(M, a + per), tid = threadIdx.x;
++    for (int i = tid; i < G0_SL_BINS; i += 256) h[i] = 0;
++    __syncthreads();
++    const float * row = score + (int64_t) blockIdx.y * M;
++    for (int i = a + tid; i < b; i += 256) {
++        const float x = row[i];
++        if (x >= 0x1p-6f) atomicAdd(&h[g0_sl_bin(x)], 1);
++    }
++    __syncthreads();
++    int * o = hist + ((int64_t) blockIdx.y * G0_SL_CHUNKS + blockIdx.x) * G0_SL_BINS;
++    for (int i = tid; i < G0_SL_BINS; i += 256) o[i] = h[i];
++}
++
++// thr[n] = lowest bin whose tail holds at most G0_SL_CAP scores; also clears the counters. grid N, block 128
++static __global__ void g0_sl_threshold(const int * __restrict__ hist, int * __restrict__ thr, int * __restrict__ count) {
++    __shared__ int h[G0_SL_BINS];
++    const int n = blockIdx.x, tid = threadIdx.x;
++    for (int i = tid; i < G0_SL_BINS; i += 128) {
++        int s = 0;
++        for (int c = 0; c < G0_SL_CHUNKS; ++c) s += hist[((int64_t) n * G0_SL_CHUNKS + c) * G0_SL_BINS + i];
++        h[i] = s;
++    }
++    __syncthreads();
++    if (tid == 0) {
++        int b = G0_SL_BINS, sum = 0;
++        while (b > 0 && sum + h[b - 1] <= G0_SL_CAP) sum += h[--b];
++        thr[n] = b;
++        count[n] = 0;
++    }
++}
++
++// grid (G0_SL_CHUNKS, N), block 256
++static __global__ void g0_sl_collect(const float * __restrict__ score, int M, const int * __restrict__ thr, int * __restrict__ count,
++                                     int * __restrict__ ids) {
++    const int per = (M + G0_SL_CHUNKS - 1) / G0_SL_CHUNKS, a = blockIdx.x * per, b = min(M, a + per), n = blockIdx.y;
++    const float * row = score + (int64_t) n * M;
++    const int t = thr[n];
++    for (int i = a + threadIdx.x; i < b; i += 256) {
++        const float x = row[i];
++        if (x >= 0x1p-6f && g0_sl_bin(x) >= t) {
++            const int j = atomicAdd(&count[n], 1);
++            if (j < G0_SL_CAP) ids[(int64_t) n * G0_SL_CAP + j] = i;
++        }
++    }
++}
++
++// exact product of candidate rows: one wave per candidate, grid (G0_SL_CAP/8, N), block 256. A lane holds 8 of the 256 k of a group.
++static __global__ void g0_sl_score(const uint8_t * __restrict__ W, int K, const int8_t * __restrict__ X8, const float2 * __restrict__ XQ,
++                                   const int * __restrict__ count, const int * __restrict__ ids, float * __restrict__ out) {
++#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
++    const int n = blockIdx.y, lane = threadIdx.x & 31, j = blockIdx.x * 8 + (threadIdx.x >> 5), G = K / G0_QK;
++    if (j >= min(count[n], G0_SL_CAP)) return;
++    const int id = ids[(int64_t) n * G0_SL_CAP + j], r = id & 15, c = lane >> 3, d = lane & 7;
++    const uint8_t * trec = W + (int64_t) (id >> 4) * G * G0_REC_B;
++    const int8_t * xb = X8 + (int64_t) n * K;
++    const float2 * qb = XQ + (int64_t) n * G;
++    float acc = 0.f;
++    for (int g = 0; g < G; ++g) {
++        const uint8_t * rec = trec + (int64_t) g * G0_REC_B;
++        const uint32_t w = *reinterpret_cast<const uint32_t *>(rec + c * 512 + r * 32 + d * 4);
++        const uint2 x = *reinterpret_cast<const uint2 *>(xb + g * G0_QK + c * 64 + d * 8);
++        int i = __builtin_amdgcn_sudot4(true, w & 0x0F0F0F0Fu, true, x.x, 0, false);
++        i = __builtin_amdgcn_sudot4(true, (w >> 4) & 0x0F0F0F0Fu, true, x.y, i, false);
++        const _Float16 * sz = reinterpret_cast<const _Float16 *>(rec + 2048 + (r & 1) * 32);
++        const float2 q = qb[g];
++        acc += ((float) sz[r >> 1] * q.x) * (float) i;
++        if (lane == 0) acc += (float) sz[8 + (r >> 1)] * q.y;
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o, 32);
++    if (lane == 0) out[(int64_t) n * G0_SL_CAP + j] = acc;
++#endif
++}
++
++// the k best candidates of a token in order. grid N, block G0_SL_CAP
++static __global__ void g0_sl_topk(const int * __restrict__ count, const int * __restrict__ ids, const float * __restrict__ score, int k,
++                                  int * __restrict__ top_id, float * __restrict__ top_score) {
++    __shared__ float s[G0_SL_CAP];
++    const int n = blockIdx.x, tid = threadIdx.x, c = min(count[n], G0_SL_CAP);
++    if (tid < c) s[tid] = score[(int64_t) n * G0_SL_CAP + tid];
++    __syncthreads();
++    if (tid >= c) {  // fewer than k candidates: distinct ids that cannot win
++        if (tid < k) {
++            top_id[(int64_t) n * k + tid] = tid;
++            top_score[(int64_t) n * k + tid] = -1e9f;
++        }
++        return;
++    }
++    const float v = s[tid];
++    int rank = 0;
++    for (int i = 0; i < c; ++i) rank += s[i] > v || (s[i] == v && i < tid);
++    if (rank < k) {
++        top_id[(int64_t) n * k + rank] = ids[(int64_t) n * G0_SL_CAP + tid];
++        top_score[(int64_t) n * k + rank] = v;
++    }
++}
 diff --git a/ggml/src/ggml-cuda/g0-w4a8.cu b/ggml/src/ggml-cuda/g0-w4a8.cu
 new file mode 100644
-index 000000000..af69564aa
+index 000000000..bc548da71
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g0-w4a8.cu
-@@ -0,0 +1,502 @@
+@@ -0,0 +1,655 @@
 +// g0lden: W4A8 products for uniform-scale Q4_K weights on RDNA3 (iu8 WMMA). See g0-w4a8-kernels.cuh.
 +
 +#include "g0-w4a8.cuh"
 +#include "ggml-impl.h"
 +
++#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
 +#include <mutex>
 +#include <atomic>
 +#include <unordered_map>
 +#include <unordered_set>
++#include <vector>
 +
 +#if defined(GGML_USE_HIP)
 +#define G0_W4A8_DEVICE 1
@@ -1267,6 +1378,148 @@ index 000000000..af69564aa
 +}
 +#endif
 +
++#if G0_W4A8_DEVICE
++// Shortlisted LM head (a product with the low-rank head in src[8] and src[9]): only a TOP_K and the GET_ROWS of its scores may read it.
++// The product fills the state, the two readers take their results from it.
++struct g0_shortlist {
++    int                 k      = 0;        // of the buffers
++    int                 n      = 0;
++    int *               hist   = nullptr;
++    int *               thr    = nullptr;  // also count (n further)
++    int *               ids    = nullptr;
++    float *             score  = nullptr;
++    int *               top_id = nullptr;
++    float *             top_score = nullptr;
++    uint64_t            eval   = 0;
++    const ggml_tensor * logits = nullptr;
++    const ggml_tensor * top    = nullptr;
++};
++static std::unordered_map<const void *, g0_shortlist> g0_shortlists;  // by backend context
++constexpr int G0_SL_N = 16, G0_SL_K = 64;
++
++static g0_shortlist & g0_shortlist_of(ggml_backend_cuda_context & ctx) {
++    std::lock_guard<std::mutex> lock(g0_mutex);
++    return g0_shortlists[&ctx];
++}
++
++static int g0_fuse_shortlist(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
++    ggml_tensor * logits = cgraph->nodes[i];
++    const ggml_tensor * W = logits->src[0], * h = logits->src[1], * P = logits->src[8], * C = logits->src[9];
++    if (P == nullptr || C == nullptr || ctx.curr_stream_no != 0) {
++        return 0;
++    }
++    const int64_t K = W->ne[0], M = W->ne[1], R = P->ne[1], N = h->ne[1];
++    if (!ggml_cuda_g0_w4a8_owns(W) || !ggml_cuda_g0_w4a8_owns(P) || !ggml_cuda_g0_w4a8_owns(C) || !g0_src1_ok(h) || h->ne[2] != 1 ||
++        h->ne[3] != 1 || h->type != GGML_TYPE_F32 || N > G0_SL_N || K > G0_K_MAX || P->ne[0] != K || C->ne[0] != R || C->ne[1] != M || (logits->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return 0;
++    }
++    const ggml_tensor * top = nullptr;
++    int n_use = 0;
++    for (int j = i + 1; j < cgraph->n_nodes; ++j) {
++        const ggml_tensor * t = cgraph->nodes[j];
++        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++            const ggml_tensor * u = t->src[s];
++            if (u == nullptr || (u != logits && u->view_src != logits)) {
++                continue;
++            }
++            if (u == logits && t->op == GGML_OP_TOP_K && top == nullptr && t->ne[0] <= G0_SL_K) {
++                top = t;
++                n_use++;
++            } else if (u == logits && t->op == GGML_OP_RESHAPE && t->ne[0] == 1 && t->ne[1] == M && t->ne[2] == N) {
++                n_use++;
++            } else if (u != logits && t->op == GGML_OP_GET_ROWS && s == 0 && u->op == GGML_OP_RESHAPE && top && t->src[1] == top) {
++                n_use++;
++            } else {
++                return 0;
++            }
++        }
++    }
++    if (top == nullptr || n_use != 3) {
++        return 0;
++    }
++    // calibration data for muse/make-shortlist.py: the head's input rows (f32), appended per call. Needs GGML_CUDA_DISABLE_GRAPHS=1
++    static FILE * dump = getenv("G0LDEN_SHORTLIST_DUMP") ? fopen(getenv("G0LDEN_SHORTLIST_DUMP"), "wb") : nullptr;
++    if (dump && N == G0_SL_N) {
++        std::vector<float> rows((size_t) (N * K));
++        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++        CUDA_CHECK(cudaMemcpy(rows.data(), h->data, rows.size() * sizeof(float), cudaMemcpyDeviceToHost));
++        fwrite(rows.data(), sizeof(float), rows.size(), dump);
++        fflush(dump);
++    }
++    g0_shortlist & sl = g0_shortlist_of(ctx);
++    if (sl.hist == nullptr) {
++        CUDA_CHECK(cudaMalloc((void **) &sl.hist, sizeof(int) * G0_SL_N * G0_SL_CHUNKS * G0_SL_BINS));
++        CUDA_CHECK(cudaMalloc((void **) &sl.thr, sizeof(int) * G0_SL_N * 2));
++        CUDA_CHECK(cudaMalloc((void **) &sl.ids, sizeof(int) * G0_SL_N * G0_SL_CAP));
++        CUDA_CHECK(cudaMalloc((void **) &sl.score, sizeof(float) * G0_SL_N * G0_SL_CAP));
++        CUDA_CHECK(cudaMalloc((void **) &sl.top_id, sizeof(int) * G0_SL_N * G0_SL_K));
++        CUDA_CHECK(cudaMalloc((void **) &sl.top_score, sizeof(float) * G0_SL_N * G0_SL_K));
++    }
++    sl.eval   = g0_eval.load();
++    sl.logits = logits;
++    sl.top    = top;
++    sl.k      = (int) top->ne[0];
++    sl.n      = (int) N;
++
++    cudaStream_t stream = ctx.stream();
++    const int n_pad = g0_n_pad((int) N), G = (int) (K / G0_QK), GR = (int) (R / G0_QK), n = (int) N;
++    ggml_cuda_pool_alloc<int8_t> x8_pool(ctx.pool());
++    ggml_cuda_pool_alloc<float2> xq_pool(ctx.pool());
++    int8_t * x8 = nullptr;
++    float2 * xq = nullptr;
++    bool     hit = false;
++    if (!g0_act_cache(ctx, h, n_pad, &x8, &xq, &hit)) {
++        x8 = x8_pool.alloc((size_t) n_pad * K);
++        xq = xq_pool.alloc((size_t) n_pad * G);
++    }
++    if (!hit) {
++        g0_act_quant<float><<<dim3(G, n_pad), 256, 0, stream>>>((const float *) h->data, h->nb[1] / 4, (int) K, n, x8, xq);
++    }
++    ggml_cuda_pool_alloc<float>  z(ctx.pool(), (size_t) N * R);
++    ggml_cuda_pool_alloc<int8_t> z8(ctx.pool(), (size_t) n_pad * R);
++    ggml_cuda_pool_alloc<float2> zq(ctx.pool(), (size_t) n_pad * GR);
++    ggml_cuda_pool_alloc<float>  coarse(ctx.pool(), (size_t) N * M);
++    g0_jobs jobs = {};
++    jobs.n = 1;
++    jobs.W[0] = (const uint8_t *) P->data;
++    jobs.dst[0] = z.get();
++    jobs.stride[0] = R;
++    jobs.end[0] = (int) (R / 16);
++    g0_launch_mm<1, 4>(ctx, jobs, (int) K, x8, xq, n, n_pad);
++    g0_act_quant<float><<<dim3(GR, n_pad), 256, 0, stream>>>(z.get(), R, (int) R, n, z8.get(), zq.get());
++    jobs.W[0] = (const uint8_t *) C->data;
++    jobs.dst[0] = coarse.get();
++    jobs.stride[0] = M;
++    jobs.end[0] = (int) (M / 16);
++    g0_launch_mm<1, 8>(ctx, jobs, (int) R, z8.get(), zq.get(), n, n_pad);
++    int * count = sl.thr + G0_SL_N;
++    g0_sl_hist<<<dim3(G0_SL_CHUNKS, n), 256, 0, stream>>>(coarse.get(), (int) M, sl.hist);
++    g0_sl_threshold<<<n, 128, 0, stream>>>(sl.hist, sl.thr, count);
++    g0_sl_collect<<<dim3(G0_SL_CHUNKS, n), 256, 0, stream>>>(coarse.get(), (int) M, sl.thr, count, sl.ids);
++    g0_sl_score<<<dim3(G0_SL_CAP / 8, n), 256, 0, stream>>>((const uint8_t *) W->data, (int) K, x8, xq, count, sl.ids, sl.score);
++    g0_sl_topk<<<n, G0_SL_CAP, 0, stream>>>(count, sl.ids, sl.score, sl.k, sl.top_id, sl.top_score);
++    CUDA_CHECK(cudaGetLastError());
++    return 1;
++}
++
++// TOP_K of a shortlisted product, or the scores of its candidates
++static int g0_take_shortlist(ggml_backend_cuda_context & ctx, ggml_tensor * node) {
++    const bool top = node->op == GGML_OP_TOP_K;
++    const ggml_tensor * logits = top ? node->src[0] : node->src[0]->view_src;
++    if (logits == nullptr || logits->op != GGML_OP_MUL_MAT || logits->src[8] == nullptr) {
++        return 0;
++    }
++    const g0_shortlist & sl = g0_shortlist_of(ctx);
++    if (sl.eval != g0_eval.load() || sl.logits != logits || (top ? node : node->src[1]) != sl.top) {
++        return 0;
++    }
++    GGML_ASSERT(ggml_is_contiguous(node) && ggml_nelements(node) == (int64_t) sl.k * sl.n);
++    CUDA_CHECK(cudaMemcpyAsync(node->data, top ? (const void *) sl.top_id : (const void *) sl.top_score, (size_t) sl.k * sl.n * 4,
++                               cudaMemcpyDeviceToDevice, ctx.stream()));
++    return 1;
++}
++#endif
++
 +int ggml_cuda_g0_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
 +#if G0_W4A8_DEVICE
 +    static const bool on = [] {
@@ -1280,6 +1533,15 @@ index 000000000..af69564aa
 +        case GGML_OP_RMS_NORM: return g0_fuse_norm(ctx, cgraph, i);
 +        case GGML_OP_GLU:
 +        case GGML_OP_UNARY:    return g0_fuse_gated(ctx, cgraph, i);
++        case GGML_OP_MUL_MAT: {
++            static const bool shortlist = [] {
++                const char * e = getenv("G0LDEN_SHORTLIST");
++                return !(e && e[0] == '0');
++            }();
++            return shortlist ? g0_fuse_shortlist(ctx, cgraph, i) : 0;
++        }
++        case GGML_OP_TOP_K:
++        case GGML_OP_GET_ROWS: return g0_take_shortlist(ctx, cgraph->nodes[i]);
 +        default:               return 0;
 +    }
 +#else
@@ -1646,6 +1908,41 @@ index ab739452d..ba9b51840 100644
      const int cc        = ggml_cuda_info().devices[ctx.device].cc;
      const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
  
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index d6bde6fa1..b74a5638b 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -952,6 +952,8 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_DFLASH_SELECTOR_PREV,                   "selector_predecessor" },
+     { LLM_TENSOR_DFLASH_SELECTOR_NEXT,                   "selector_successor" },
+     { LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,                 "selector_hidden" },
++    { LLM_TENSOR_DFLASH_SHORTLIST_PROJ,                  "shortlist_proj" },
++    { LLM_TENSOR_DFLASH_SHORTLIST_HEAD,                  "shortlist_head" },
+     { LLM_TENSOR_DFLASH_CTX_MIX,                         "blk.%d.ctx_mix" },
+     { LLM_TENSOR_DFLASH_CTX_NORM,                        "blk.%d.ctx_norm" },
+     { LLM_TENSOR_DFLASH_ATTN_K_CTX,                      "blk.%d.attn_k_ctx" },
+@@ -1399,6 +1401,8 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_DFLASH_SELECTOR_PREV,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+     {LLM_TENSOR_DFLASH_SELECTOR_NEXT,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+     {LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DFLASH_SHORTLIST_PROJ,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DFLASH_SHORTLIST_HEAD,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DFLASH_CTX_MIX,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DFLASH_CTX_NORM,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_DFLASH_ATTN_K_CTX,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index a6b6bffca..7c4f2ed0a 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -955,6 +955,8 @@ enum llm_tensor {
+     LLM_TENSOR_DFLASH_SELECTOR_PREV,
+     LLM_TENSOR_DFLASH_SELECTOR_NEXT,
+     LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,
++    LLM_TENSOR_DFLASH_SHORTLIST_PROJ,
++    LLM_TENSOR_DFLASH_SHORTLIST_HEAD,
+     LLM_TENSOR_DFLASH_CTX_MIX,
+     LLM_TENSOR_DFLASH_CTX_NORM,
+     LLM_TENSOR_DFLASH_ATTN_K_CTX,
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
 index 8ce8e0165..6c27a5df5 100644
 --- a/src/llama-kv-cache-iswa.cpp
@@ -1713,8 +2010,21 @@ index 74a1036b3..c65ae95b9 100644
      if (use_mmap_buffer) {
          for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
              pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 650e71d26..4ffb3aa0d 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -954,6 +954,8 @@ struct llama_model {
+     struct ggml_tensor * dflash_selector_prev   = nullptr;
+     struct ggml_tensor * dflash_selector_next   = nullptr;
+     struct ggml_tensor * dflash_selector_hidden = nullptr;
++    struct ggml_tensor * dflash_shortlist_proj  = nullptr; // g0lden: low-rank LM head that picks the candidates to score exactly
++    struct ggml_tensor * dflash_shortlist_head  = nullptr;
+ 
+     struct ggml_tensor * lilicorr_token_proj          = nullptr;
+     struct ggml_tensor * lilicorr_token_proj_b        = nullptr;
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index 759ea5b16..61f7f4a47 100644
+index 759ea5b16..72b469406 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
 @@ -419,15 +419,26 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
@@ -1758,11 +2068,40 @@ index 759ea5b16..61f7f4a47 100644
          Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
          Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
          Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+@@ -657,6 +673,14 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+     auto * output = get_lm_head(*this, model);
+     cur = build_lora_mm(output, cur);
+ 
++    // g0lden: a hint for the backend. The product is still defined as output * cur; a backend that knows the hint scores
++    // only the rows that shortlist_head * (shortlist_proj * cur) picks, which is all the DFlash2 selector reads.
++    if (model.dflash_shortlist_proj && model.dflash_shortlist_head && !model.d2t && cur->op == GGML_OP_MUL_MAT &&
++            cur->src[0] == output && cur->ne[0] == model.dflash_shortlist_head->ne[1] && cur->ne[0] == (int64_t) model.vocab.n_tokens()) {
++        cur->src[8] = model.dflash_shortlist_proj;
++        cur->src[9] = model.dflash_shortlist_head;
++    }
++
+     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
+     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
+         cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
 diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
-index c37e962b9..38e5c1b1e 100644
+index c37e962b9..e9e775be8 100644
 --- a/src/models/dflash2.cpp
 +++ b/src/models/dflash2.cpp
-@@ -78,11 +78,8 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+@@ -18,6 +18,13 @@ void llama_model_dflash::load_tensors_dflash2() {
+     dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
+     dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
+ 
++    // optional: logits ~= shortlist_head * (shortlist_proj * hidden)
++    if (const auto * meta = ml->get_tensor_meta(tn(LLM_TENSOR_DFLASH_SHORTLIST_PROJ, "weight").str().c_str())) {
++        const int64_t rank_head = meta->ne[1];
++        dflash_shortlist_proj = create_tensor(tn(LLM_TENSOR_DFLASH_SHORTLIST_PROJ, "weight"), { n_embd, rank_head }, 0);
++        dflash_shortlist_head = create_tensor(tn(LLM_TENSOR_DFLASH_SHORTLIST_HEAD, "weight"), { rank_head, n_vocab }, 0);
++    }
++
+     load_tensors_dflash2_conv();
+ 
+     LLAMA_LOG_INFO("%s: DFlash2 conv kernel = %u, group = %u, selector rank = %u, top-k = %u\n", __func__,
+@@ -78,11 +85,8 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
      }
      ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
      ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
@@ -1776,7 +2115,7 @@ index c37e962b9..38e5c1b1e 100644
      coeff_all = ggml_repeat_4d(ctx0, coeff_all, group_size, n_groups, kernel_size, n_tokens);
  
      ggml_tensor * base_side = ggml_reshape_4d(ctx0,
-@@ -104,10 +101,9 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+@@ -104,10 +108,9 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
          }
          values = ggml_reshape_2d(ctx0, values, hidden_size, n_tokens);
  
@@ -1790,7 +2129,7 @@ index c37e962b9..38e5c1b1e 100644
  
          ggml_tensor * term = ggml_mul(ctx0, weight, values);
          result = result ? ggml_add(ctx0, result, term) : term;
-@@ -170,13 +166,13 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+@@ -170,13 +173,13 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
                  rank, n_pred, n_pos, n_blocks);
  
          ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);
@@ -1806,6 +2145,16 @@ index c37e962b9..38e5c1b1e 100644
          if (hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f) {
              const float cap = hparams.f_final_logit_softcapping;
              score = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, score, 1.0f / cap)), cap);
+@@ -225,4 +228,9 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
+     build_logits(cur);
+ 
+     build_dflash2_selector(*this, model, inp_tokens);
++
++    // the product of a shortlisted head only holds the candidates: do not offer it as raw logits
++    if (res->t_logits && res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->src[8]) {
++        res->t_logits = nullptr;
++    }
+ }
 diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
 index 88311adb0..bb1b7144e 100644
 --- a/src/models/muse-glimmer.cpp

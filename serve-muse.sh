@@ -19,6 +19,10 @@ kv=${G0LDEN_MUSE_KV:-q4_1}
 draft=${G0LDEN_MUSE_DRAFT:-15}
 # probabilistic = sample the draft and verify by rejection: same output distribution, more accepted tokens at temperature > 0
 draft_sampling=${G0LDEN_MUSE_DRAFT_SAMPLING:-probabilistic}
+# muse/make-shortlist.py writes the -shortlist drafter: same drafts, a cheaper output head
+drafter=dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K
+[[ -f $models/$drafter-shortlist.gguf ]] && drafter+=-shortlist
+drafter=${G0LDEN_MUSE_DRAFTER:-$drafter.gguf}
 ubatch=${G0LDEN_MUSE_UBATCH:-512}
 cache_ram=${G0LDEN_MUSE_CACHE_RAM:-1024}
 checkpoints=${G0LDEN_MUSE_CHECKPOINTS:-4}
@@ -37,7 +41,7 @@ trap '"$podman" stop --time 10 "$name" >/dev/null 2>&1' TERM INT HUP
   "$image" /opt/g0lden/engine/bin/llama-server \
   --host 127.0.0.1 --port "$port" \
   -m /models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
-  -md /models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --spec-type draft-dflash2 --spec-draft-n-max "$draft" --spec-draft-sampling "$draft_sampling" -ngld 99 \
+  -md "/models/$drafter" --spec-type draft-dflash2 --spec-draft-n-max "$draft" --spec-draft-sampling "$draft_sampling" -ngld 99 \
   --mmproj /models/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
   -ngl 99 -fa on -c "$ctx" -ctk "$kv" -ctv "$kv" -np 1 -b 2048 -ub "$ubatch" \
   --jinja --temp 1.0 --top-p 0.95 --top-k 64 --min-p 0 \

@@ -2,6 +2,8 @@
 
 g0lden (named Facthhorium until v0.6.2) runs Inkling 2 Mini on AMD GPUs with Loom, Qwen4-35B-A3B with a patched Super ROC, and Muse Glimmer 1.5 30B with a patched llama.cpp. It was tested on the Radeon 8060S (gfx1151).
 
+v0.10.0 (unreleased): Muse Glimmer 1.5 serves several chats at once from one 524,288-token pool. Three short chats decode at 104 tok/s together (73 with the same three slots on v0.9.0), a 50K chat beside two short ones at 83 (45), and one chat alone is as fast as before. See [Several chats on Glimmer](#several-chats-on-glimmer) and [verification/v0.10.0.md](verification/v0.10.0.md).
+
 v0.9.0 (unreleased): Muse Glimmer 1.5 is faster in long agent sessions. With 50K to 100K tokens of context a decode round takes 5 to 12% less time and a short tool result is read in about 25% less. The engine no longer keeps a CPU core busy while it generates (107% to 13% of a core). See [verification/v0.9.0.md](verification/v0.9.0.md).
 
 v0.8.0 (unreleased): faster Muse Glimmer 1.5. At 45 W and temperature 1.0, eight prompts average 58.9 tok/s (v0.7.1: 49.6); with 30K tokens of context, decode goes from about 30 to 34 tok/s and prefill from about 350 to 390 tok/s. See [verification/v0.8.0.md](verification/v0.8.0.md). [DENSE-MODELS.md](DENSE-MODELS.md) collects every optimization, what it gained, what failed, and how to port them to the next dense model.
@@ -251,7 +253,7 @@ Retrieval found all 4 facts at 230,469 tokens and again after the chat grew to 2
 - samples the draft at 0.9x the temperature within a 0.95 nucleus. With `--spec-draft-sampling probabilistic` (the launcher's default, `G0LDEN_MUSE_DRAFT_SAMPLING=greedy` for the old way) drafts are verified by rejection sampling, which keeps the target's output distribution.
 - blocks instead of spinning while it waits for an integrated GPU (`G0LDEN_WAIT=spin|yield|block|auto`).
 
-The launcher's defaults (`G0LDEN_MUSE_*`): 524,288 tokens of context, q4_1 global KV, 15 draft tokens per round, 512-token micro-batches, a 1 GiB prompt RAM cache and 4 context checkpoints (llama.cpp's defaults are 8 GiB and 32, each checkpoint about 100 MB of sliding-window KV, which pushed a 32 GB machine into swap). It copies each run's header and timing lines into `llama-server.log`, where rati0's speed card reads them.
+The launcher's defaults (`G0LDEN_MUSE_*`): 524,288 tokens of context, q4_1 global KV, 15 draft tokens per round, 512-token micro-batches, a 1 GiB prompt RAM cache (none with several chats) and 4 context checkpoints (llama.cpp's defaults are 8 GiB and 32, each checkpoint about 100 MB of sliding-window KV, which pushed a 32 GB machine into swap). It copies each run's header and timing lines into `llama-server.log`, where rati0's speed card reads them.
 
 Measured at 45 W:
 
@@ -262,6 +264,18 @@ Measured at 45 W:
 | Prompt reading | about 430 tokens/s on short prompts, about 280 averaged over a 100K prompt |
 | Wikitext perplexity, f16 vs q4_1 global KV | 4.586-4.597 in every combination (within noise) |
 | Memory with the model loaded | 22.9 GB at 524,288 tokens; 23.7 GB at 655,360; 26.1 GB at 1M |
+
+### Several chats on Glimmer
+
+`FACTHHORIUM_SESSIONS=3` (or `G0LDEN_MUSE_SESSIONS`, 1 to 4, default 1) lets that many chats run at once on one pool of `FACTHHORIUM_CONTEXT` tokens (524,288 by default), as for Qwen4:
+
+- Each chat may grow to the whole pool. When it is full, the idle chat that is cheapest to read again leaves; when none is idle, the newest request waits and goes on later.
+- Chats that generate together share one 16-token round of the model, so the total speed grows with the chats instead of staying the same. The output distribution of each chat does not change.
+- While a chat generates, the prompts of the others are read in steps of 192 tokens, so it keeps going.
+- A new chat with the same system prompt and tools as another one reads only its own message. A chat keeps its slot when others with the same start arrive.
+- For clients written for one slot, saving slot 0 takes the chat that ran last and restoring into it takes an empty slot, or the shortest idle chat.
+
+Numbers are in [verification/v0.10.0.md](verification/v0.10.0.md).
 
 Slot save and restore carry the drafter state and the context checkpoints, so rati0's h0t, pause and model_yield work: after a save, an unload, a reload and a restore, the next turn read 14 tokens, also when it dropped a 2,500-token answer that had been cut off.
 

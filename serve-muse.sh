@@ -14,7 +14,7 @@ models=${G0LDEN_MUSE_MODELS:-$HOME/.local/share/ai-workspace/models/muse-glimmer
 slots=${G0LDEN_MUSE_SLOTS:-$HOME/.local/share/ai-workspace/slots}
 logs=${G0LDEN_MUSE_LOGS:-$HOME/.local/share/ai-workspace/logs}
 image=${G0LDEN_MUSE_IMAGE:-localhost/facthhorium-superroc:rocm7.2.4}
-ctx=${G0LDEN_MUSE_CONTEXT:-524288}
+ctx=${G0LDEN_MUSE_CONTEXT:-${FACTHHORIUM_CONTEXT:-524288}}
 kv=${G0LDEN_MUSE_KV:-q4_1}
 draft=${G0LDEN_MUSE_DRAFT:-15}
 # probabilistic = sample the draft and verify by rejection: same output distribution, more accepted tokens at temperature > 0
@@ -24,15 +24,25 @@ drafter=dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K
 [[ -f $models/$drafter-shortlist.gguf ]] && drafter+=-shortlist
 drafter=${G0LDEN_MUSE_DRAFTER:-$drafter.gguf}
 ubatch=${G0LDEN_MUSE_UBATCH:-512}
-cache_ram=${G0LDEN_MUSE_CACHE_RAM:-1024}
 checkpoints=${G0LDEN_MUSE_CHECKPOINTS:-4}
+# chats held at once. They share one KV pool of $ctx tokens: each may grow to all of it, and when it is full the idle chat that is
+# cheapest to read again leaves. rati0 reads the same FACTHHORIUM_SESSIONS from its llama-swap entry
+sessions=${G0LDEN_MUSE_SESSIONS:-${FACTHHORIUM_SESSIONS:-1}}
+[[ $sessions =~ ^[1-4]$ ]] || { echo "sessions must be 1 to 4, not '$sessions'" >&2; exit 2; }
+# llama-server's RAM copy of chats that left their slot: with one slot it brings back the chat before (1 GiB); with several the
+# pool keeps the chats, and the copy would take 0.4 GB or more for each small one
+cache_ram=${G0LDEN_MUSE_CACHE_RAM:-$(( sessions > 1 ? 0 : 1024 ))}
+parallel=(-np "$sessions")
+if (( sessions > 1 )); then
+  parallel+=(--kv-unified --no-cache-idle-slots)
+fi
 podman=$(command -v podman)
 
 "$podman" rm --force --time 5 "$name" >/dev/null 2>&1 || true
 log="$logs/muse-glimmer-15.log"
 [[ -f $log ]] && mv -f "$log" "$log.prev"
-printf '\n===== %s  start: -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -c %s =====\n===== engine=g0lden-muse@w4a8 drafter=dflash2 · note: Muse Glimmer 1.5 on llama.cpp-muse, KV %s global / f16 SWA, draft %s %s, vision on =====\n' \
-  "$(date --iso-8601=seconds)" "$ctx" "$kv" "$draft" "$draft_sampling" >>"$logs/llama-server.log"
+printf '\n===== %s  start: -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -c %s =====\n===== engine=g0lden-muse@w4a8 drafter=dflash2 · note: Muse Glimmer 1.5 on llama.cpp-muse, KV %s global / f16 SWA, draft %s %s, %s chats, vision on =====\n' \
+  "$(date --iso-8601=seconds)" "$ctx" "$kv" "$draft" "$draft_sampling" "$sessions" >>"$logs/llama-server.log"
 # ROCr 7.2 keeps a CPU core busy during generation; this library stops that (muse/hsa-wait-fix.c). G0LDEN_HSA_WAIT_FIX=0 = off
 preload=()
 if [ "${G0LDEN_HSA_WAIT_FIX:-1}" != 0 ] && [ -e "$engine/bin/libg0-hsawait.so" ]; then
@@ -46,12 +56,14 @@ trap '"$podman" stop --time 10 "$name" >/dev/null 2>&1' TERM INT HUP
   -e LD_LIBRARY_PATH=/opt/g0lden/engine/bin -e "G0LDEN_W4A8=${G0LDEN_W4A8:-1}" -e "G0LDEN_FA=${G0LDEN_FA:-1}" \
   -e "G0LDEN_DRAFT_STOP=${G0LDEN_DRAFT_STOP:-0.3}" -e "G0LDEN_SHORT_TURN=${G0LDEN_SHORT_TURN:-1}" \
   -e "G0LDEN_CONV=${G0LDEN_CONV:-1}" -e "G0LDEN_SAMPLER_SHORTLIST=${G0LDEN_SAMPLER_SHORTLIST:-1}" "${preload[@]}" \
+  -e "G0LDEN_DRAFT_ROWS=${G0LDEN_DRAFT_ROWS:-16}" -e "G0LDEN_PROMPT_SHARE=${G0LDEN_PROMPT_SHARE:-192}" -e "G0LDEN_FA_LIST=${G0LDEN_FA_LIST:-1}" \
+  -e G0LDEN_SLOT_AUTO=1 \
   "$image" /opt/g0lden/engine/bin/llama-server \
   --host 127.0.0.1 --port "$port" \
   -m /models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   -md "/models/$drafter" --spec-type draft-dflash2 --spec-draft-n-max "$draft" --spec-draft-sampling "$draft_sampling" -ngld 99 \
   --mmproj /models/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
-  -ngl 99 -fa on -c "$ctx" -ctk "$kv" -ctv "$kv" -np 1 -b 2048 -ub "$ubatch" \
+  -ngl 99 -fa on -c "$ctx" -ctk "$kv" -ctv "$kv" "${parallel[@]}" -b 2048 -ub "$ubatch" \
   --jinja --temp 1.0 --top-p 0.95 --top-k 64 --min-p 0 \
   --cache-ram "$cache_ram" --ctx-checkpoints "$checkpoints" \
   --slot-save-path "$slots" --no-webui --log-file "$log" &

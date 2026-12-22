@@ -18,14 +18,15 @@ Contents:
 6. [Attention and the KV cache](#6-attention-and-the-kv-cache)
 7. [Fewer, larger kernels](#7-fewer-larger-kernels)
 8. [Speculative decoding](#8-speculative-decoding)
-9. [Prefill](#9-prefill)
-10. [Host, power and memory](#10-host-power-and-memory)
-11. [Checking quality](#11-checking-quality)
-12. [Measuring without fooling yourself](#12-measuring-without-fooling-yourself)
-13. [What did not work](#13-what-did-not-work)
-14. [Open ideas](#14-open-ideas)
-15. [Porting to a new dense model](#15-porting-to-a-new-dense-model)
-16. [Switches and code map](#16-switches-and-code-map)
+9. [Several chats at once](#9-several-chats-at-once)
+10. [Prefill](#10-prefill)
+11. [Host, power and memory](#11-host-power-and-memory)
+12. [Checking quality](#12-checking-quality)
+13. [Measuring without fooling yourself](#13-measuring-without-fooling-yourself)
+14. [What did not work](#14-what-did-not-work)
+15. [Open ideas](#15-open-ideas)
+16. [Porting to a new dense model](#16-porting-to-a-new-dense-model)
+17. [Switches and code map](#17-switches-and-code-map)
 
 ## 1. The short version
 
@@ -154,7 +155,7 @@ At load, `g0_check_uniform` tests each Q4_K tensor for equal scales. Tensors tha
 path.
 
 **For a new model:** read the model card for the training format first. Look for the group size, symmetric or asymmetric,
-and whether activations were int8. If the scales are not uniform over 256, see section 15.
+and whether activations were int8. If the scales are not uniform over 256, see section 16.
 
 ### 5.2 Repack into a layout that matches the kernel
 
@@ -203,7 +204,7 @@ as well: each part writes partial sums and a second small kernel adds them. The 
 Activations use one int8 scale per token and 256 values (absmax / 127), stored in the order the matrix unit reads them, along
 with their sum for the zero-point term. q, k, v and the gate read the same input, as do the FFN's up and gate, so the quantized
 input is cached per graph evaluation. A scale per whole token was worse: +1.4% perplexity against +0.65% per group, though such
-small differences are close to the noise (section 11).
+small differences are close to the noise (section 12).
 
 ### 5.6 Large batches need another kernel
 
@@ -360,7 +361,37 @@ state copy per turn. One checkpoint at the start of the turn is enough: 563 to 4
   for those maxima and a sort of what is left take 0.04 ms per token instead of 0.11, with the same result. Together with not cloning the
   sampler every round: about 0.6 ms.
 
-## 9. Prefill
+## 9. Several chats at once
+
+With one shared pool (`-np 3 --kv-unified`) stock llama.cpp gives every chat its own full draft. Two chats then check 32 tokens per round, which
+costs 1.6 times a round of 16: twice the chats, the same total speed. A dense model has one cheap batch of 16 rows per read of the weights, so the
+chats have to share it.
+
+1. **Share the rows.** Every chat keeps the row of its last token; the rest of the 16 go, one at a time, to the draft token with the best chance to
+   count (the product of the acceptance estimates of section 8.7 along its draft). The chance of a token depends only on the tokens before it,
+   so the output distribution of every chat stays exact. The round keeps one shape, so its graph is reused.
+2. **Keep the drafter small.** Two chats double the drafter's batch. Extend its shortlist to more rows, feed the accepted tokens of all chats in
+   one step (steps of 7 and 9 rows rebuild a graph each time, one of 16 does not), and from three chats, or two long ones, draft blocks of 8.
+3. **Read only the chat's own cells.** All chats live in one array, and attention reads up to the highest used cell. Give each chat whole blocks of 256
+   cells, make a list of the 32-key chunks that a group of 16 tokens can see at all, once per graph, and let every layer divide that list
+   instead of the array. An idle 100K chat cost a 50K one 4.4 ms per round before and about 1 ms after. A graph capture keeps the pointers it saw, so
+   never free such a list.
+4. **Cut prompts into steps.** A 2,048-token step stops every other chat for 5 seconds. While a chat generates, a step has 192 rows, drafts included (the batch
+   kernel pads to 64: 128 prompt tokens plus 16 draft rows would cost as much as 192).
+5. **Choose the slot by what has to be read again.** Chats of one client start with the same system prompt and tools. Picking the slot with the longest common
+   prefix lets a new chat take a long one's slot and drop its history. Count the new tokens plus the tokens another chat would lose, and treat a
+   prompt that covers the slot's last user message as the same chat, whose dropped reasoning is no loss. The same rule picks who leaves a full pool.
+6. **Share the common start.** The cells of a common start can belong to several chats. The sliding window cannot be shared like that, but the
+   checkpoint after the system prompt holds it. A new chat with a known start reads only its own message.
+
+Measured at 45 W against the same three slots without these steps: 2 short chats 69.6 to 81.5 tok/s in total, 3 short chats 73.3 to 103.8, a 50K chat
+with 2 short ones 44.8 to 82.6, a 50K and a 100K chat 37.4 to 40.6. Two long chats stay slow because attention must read both.
+
+Also: a saved chat that is restored must be able to push idle chats out of a full pool, like a new prompt does.
+
+A single chat must not pay for any of this: with one slot the paths are the old ones, and the list kernel is a separate template.
+
+## 10. Prefill
 
 Prefill is limited by compute, so it follows the clock, and the clock follows the power limit.
 
@@ -379,7 +410,7 @@ on the same chip without stating their power.
 The cheapest prefill is the one that does not happen: keep the prompt cache, save and restore slots, and read long system prompts
 ahead of time. A saved 10,026-token slot re-read 5 tokens after a restore.
 
-## 10. Host, power and memory
+## 11. Host, power and memory
 
 - **One power budget.** CPU and GPU share the 45 W. HIP's default wait kept two CPU threads busy, about 190% CPU. A blocking
   wait (`hipDeviceScheduleBlockingSync`) brought that to 113%, with no measurable change in speed. It stays on because it
@@ -389,14 +420,14 @@ ahead of time. A saved 10,026-token slot re-read 5 tokens after a restore.
 - **Watch total memory, not only the model.** An early build looked slow in real use (116 ms per round, 98 expected) because the
   machine was swapping. llama.cpp's defaults allow an 8 GiB prompt cache and 32 context checkpoints of about 100 MB each. The
   launcher sets 1 GiB and 4.
-- **Heat hides everything.** See section 12.
+- **Heat hides everything.** See section 13.
 
 **The busy core.** ROCr 7.2's event thread (`AsyncEventsLoop`) removes duplicate events with `std::unique` but does not move their ages
 along, so the next wait sees an old age and returns at once: one core at 95% during generation. `muse/hsa-wait-fix.c` wraps that ioctl and
 puts the right age back. CPU use drops from 107% to 13%, a round gets about 1 ms longer because the CPU is asleep when a pass ends. A free
 core was preferred here; `G0LDEN_HSA_WAIT_FIX=0` gives the millisecond back.
 
-## 11. Checking quality
+## 12. Checking quality
 
 Rules:
 
@@ -418,7 +449,7 @@ Test the 16-row path separately (`-ub 16`): it is another kernel than the prompt
 Then test behaviour through the real launcher at the real context size: an image with text, several tool calls, a password hidden in a
 long prompt, and a slot saved, erased and restored.
 
-## 12. Measuring without fooling yourself
+## 13. Measuring without fooling yourself
 
 - **Switch modes inside one server when you can.** Separate runs gave 1.6 ms per checked token; alternating requests in one server gave 0.9.
 - **Pin the power mode and check it after each run.** After a hot run the regulator cut the limit to 28 to 37 W for a while: the same
@@ -435,7 +466,7 @@ long prompt, and a slot saved, erased and restored.
 - **Micro-benchmarks need cold weights.** Rotate through several copies of a matrix, or the cache makes the kernel look faster than the
   memory allows. Run once with cached weights too: that shows the compute-only time, so you know which limit you are at.
 
-## 13. What did not work
+## 14. What did not work
 
 | idea | result |
 | --- | --- |
@@ -455,10 +486,10 @@ long prompt, and a slot saved, erased and restored.
 | the int4 matrix instruction for int8 activations | needs two passes, same energy |
 | skipping values with a negligible softmax weight | none are exactly zero at 100K, and thresholds lose real mass |
 | sampling from a CPU shortlist with a plain scan | 0.11 against 0.11 ms per token; with vector instructions it is 0.04, see 8.9 |
-| waking ROCr's event thread more often, polling 0.2 to 4 ms after each event, or 1 ms main-thread waits | does not win back the 1 ms that a sleeping event thread costs (section 10) |
+| waking ROCr's event thread more often, polling 0.2 to 4 ms after each event, or 1 ms main-thread waits | does not win back the 1 ms that a sleeping event thread costs (section 11) |
 | an unrelated busy loop on another core | 79 to 99 ms per round: it takes the GPU's power |
 
-## 14. Open ideas
+## 15. Open ideas
 
 Gains are *estimates* for Glimmer's round of about 82 ms.
 
@@ -472,7 +503,7 @@ Gains are *estimates* for Glimmer's round of about 82 ms.
 | a 16-node tree instead of a 16-token line | 5 to 10% more tokens per round | the drafter's later positions assume its first choice |
 | train or tune the drafter on your own kind of text | unknown | training cost |
 
-## 15. Porting to a new dense model
+## 16. Porting to a new dense model
 
 In this order. Stop when the numbers are good enough.
 
@@ -517,7 +548,7 @@ how much carries over.
 5. Per-operation timer on the target and the drafter. Work from the top of the list.
 6. Grouping, fusion, BF16 leftovers in the drafter, shortlisted head.
 7. Prefill: batch kernel, attention for large batches.
-8. Quality and behaviour checks of section 11, then the launcher.
+8. Quality and behaviour checks of section 12, then the launcher.
 
 **D. Traps in llama.cpp's HIP backend**
 
@@ -530,9 +561,9 @@ how much carries over.
 - Loading a changed model file: optional tensors must be declared, or the loader rejects the file.
 
 **MoE models** read only part of their weights per token, so the balance is different: a wide verify touches more experts and should
-not be expected to be nearly free. Sections 6 to 8 and 10 to 12 should carry over better than section 5 (*not tested with these kernels*).
+not be expected to be nearly free. Sections 6 to 9 and 11 to 13 should carry over better than section 5 (*not tested with these kernels*).
 
-## 16. Switches and code map
+## 17. Switches and code map
 
 All kernels live in `muse/llama.cpp-muse.patch`. Set a switch to compare with and without a step.
 
@@ -553,6 +584,11 @@ All kernels live in `muse/llama.cpp-muse.patch`. Set a switch to compare with an
 | `G0LDEN_HSA_WAIT_FIX=0` | launcher: do not load the ROCr fix |
 | `G0LDEN_DRAFT_STOP=0` | always check the full draft (0.3: the expected gain below which a draft stops, at 100K) |
 | `G0LDEN_SHORT_TURN=0` | two checkpoints on every turn |
+| `G0LDEN_DRAFT_ROWS=n` | rows that the chats of a round share (16), 0 = every chat checks its whole draft |
+| `G0LDEN_DRAFT_BLOCK=n` | draft block with several chats (16, or 8 from three chats and for long ones) |
+| `G0LDEN_PROMPT_SHARE=n` | rows of a prompt step while another chat generates (192), 0 = no limit |
+| `G0LDEN_FA_LIST=0` | attention reads all cells of a shared pool |
+| `G0LDEN_SLOT_AUTO=1` | launcher: "slot 0" means the chat that ran last (save) or a free slot (restore) |
 | `G0LDEN_MUSE_DRAFT_SAMPLING=greedy` | launcher: greedy drafts |
 | `G0LDEN_MUSE_DRAFTER=file` | launcher: another drafter file |
 | `G0_OPPROF=1` | time per operation at exit, with `GGML_CUDA_DISABLE_GRAPHS=1` |
@@ -564,7 +600,9 @@ All kernels live in `muse/llama.cpp-muse.patch`. Set a switch to compare with an
 | `ggml/src/ggml-cuda/g0-fattn-kernels.cuh` | attention |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | hooks, wait mode, per-operation timer |
 | `src/models/muse-glimmer.cpp`, `dflash.cpp`, `dflash2.cpp` | graph order, drafter, shortlist hint |
-| `common/speculative.cpp` | draft sampling |
+| `common/speculative.cpp` | draft sampling, draft blocks of several chats |
+| `tools/server/server-context.cpp`, `server-slot-sched.cpp` | shared rows, prompt steps, slot choice and eviction |
+| `src/llama-kv-cache.cpp` | cells of a chat kept together |
 | `src/llama-kv-cache-iswa.cpp` | separate KV types for global and window layers |
 
-Measurements: [v0.8.0](verification/v0.8.0.md), [v0.9.0](verification/v0.9.0.md). Changes to upstream code: [MODIFICATIONS.md](MODIFICATIONS.md).
+Measurements: [v0.8.0](verification/v0.8.0.md), [v0.9.0](verification/v0.9.0.md), [v0.10.0](verification/v0.10.0.md). Changes to upstream code: [MODIFICATIONS.md](MODIFICATIONS.md).

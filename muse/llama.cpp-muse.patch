@@ -208,10 +208,68 @@ index 078bfd984..a90ad1e9e 100644
      // Check if a backend sampler has already sampled a token in which case we
      // return that token id directly.
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 79ca8d56b..5bd87b0d8 100644
+index 79ca8d56b..3361040e1 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -1684,6 +1684,18 @@ public:
+@@ -1242,6 +1242,23 @@ public:
+ 
+         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+ 
++        // g0lden: the rows of all chats go into the draft cache together: one step instead of one per chat, and its size stays the
++        // same from round to round, so the graph is reused
++        const auto inject_dev = [&]() {
++            if (batch_inject.size() == 0) {
++                return true;
++            }
++            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
++            if (rc != 0) {
++                LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d)\n", __func__, rc, (int) batch_inject.size());
++            }
++            batch_inject.clear();
++            return rc == 0;
++        };
++        if (use_dev_features) {
++            batch_inject.clear();
++        }
++
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             if (i_batch_beg[seq_id] < 0) {
+                 continue;
+@@ -1276,21 +1293,15 @@ public:
+ 
+                 if (use_dev_features) {
+                     // the features are the target batch rows in the target's device buffer
+-                    batch_inject.clear();
+                     for (int32_t i = 0; i < n_chunk; ++i) {
++                        if ((int32_t) batch_inject.size() == n_ubatch && !inject_dev()) {
++                            return false;
++                        }
+                         const int32_t   row        = i_batch_beg[seq_id] + offset + i;
+                         const llama_pos p          = batch_in.tokens[row].pos[0];
+                         const llama_pos pos_arr[4] = { p, p, p, 0 };
+                         batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                     }
+-
+-                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+-                    if (rc != 0) {
+-                        LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+-                                __func__, rc, (int) n_chunk, (int) offset);
+-                        return false;
+-                    }
+-                    store_context_features(seq_id, n_chunk);
+                     continue;
+                 }
+ 
+@@ -1325,7 +1336,7 @@ public:
+             }
+         }
+ 
+-        return true;
++        return !use_dev_features || inject_dev();
+     }
+ 
+     void draft(common_speculative_draft_params_vec & dparams) override {
+@@ -1684,6 +1695,18 @@ public:
      }
  };
  
@@ -230,7 +288,37 @@ index 79ca8d56b..5bd87b0d8 100644
  // DFlash2: walks the lattice of the selector over the top-k candidates of the block
  struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
      int32_t selector_top_k = 0;
-@@ -1775,7 +1787,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1727,6 +1750,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         std::vector<int32_t> i_block_beg(n_seq, -1);
+         std::vector<int32_t> n_block    (n_seq,  0);
+ 
++        int  n_drafting = 0;
++        bool all_long   = true; // see stop_min below: long chats rarely check more than 7 tokens
++        for (const auto & dp : dparams) {
++            n_drafting += dp.drafting;
++            all_long   &= !dp.drafting || dp.pos0 >= 16384;
++        }
++        // g0lden: three and more chats, or two long ones, share the 16 rows of a round, so none of them can use more than a few
++        // tokens: a block of 8 drafts them as well and halves the drafter's work
++        static const int32_t block_set = [] {
++            const char * e = getenv("G0LDEN_DRAFT_BLOCK");
++            return e ? std::max(2, atoi(e)) : 0;
++        }();
++        const int32_t block_multi = block_set > 0 ? block_set : n_drafting > 2 || all_long ? 8 : 16;
++
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+             if (!dp.drafting) {
+@@ -1737,7 +1774,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
++            const int32_t n_draft = n_drafting > 1 ? std::min(params.n_max, block_multi - 1) : params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+@@ -1775,7 +1812,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
              const bool sample = params.probabilistic && dp.result_q;
  
              // greedy keeps temperature 1, sampling uses the target's
@@ -242,7 +330,7 @@ index 79ca8d56b..5bd87b0d8 100644
  
              if (sample && dflash2_seed[seq_id] != dp.seed) {
                  dflash2_seed[seq_id] = dp.seed;
-@@ -1783,9 +1798,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1783,9 +1823,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                  dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
              }
  
@@ -264,16 +352,16 @@ index 79ca8d56b..5bd87b0d8 100644
              int32_t predecessor = 0;
              for (int32_t i = 1; i < n_block_tokens; ++i) {
                  const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
-@@ -1794,7 +1821,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1794,7 +1846,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
  
                  predecessor = (int32_t) std::distance(scores,
                          std::max_element(scores, scores + top_k));
 -                if (params.p_min > 0.0f || sample) {
-+                if (params.p_min > 0.0f || sample || stop_min > 0.0f) {
++                if (params.p_min > 0.0f || sample || stop_min > 0.0f || dp.result_acc) {
                      // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                      probs.resize(top_k);
                      float sum = 0.0f;
-@@ -1805,6 +1832,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1805,6 +1857,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                      if (1.0f / sum < params.p_min) {
                          break;
                      }
@@ -286,10 +374,13 @@ index 79ca8d56b..5bd87b0d8 100644
 +                        }
 +                        alive *= acc;
 +                    }
++                    if (dp.result_acc) {
++                        dp.result_acc->push_back(dflash2_acceptance(1.0f / sum));
++                    }
                      for (int32_t k = 0; k < top_k; ++k) {
                          probs[k] /= sum;
                      }
-@@ -1817,6 +1853,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1817,6 +1881,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                      }
                      std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
  
@@ -311,7 +402,7 @@ index 79ca8d56b..5bd87b0d8 100644
                      // a round-off overshoot keeps the argmax, which has q > 0
                      double u = std::uniform_real_distribution<double>(0.0, 1.0)(dflash2_rng[seq_id]);
                      for (const int32_t k : sorted_idx) {
-@@ -1830,7 +1881,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1830,7 +1909,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                      auto & q = dp.result_q->emplace_back();
                      q.reserve(top_k);
                      for (int32_t k = 0; k < top_k; ++k) {
@@ -322,6 +413,21 @@ index 79ca8d56b..5bd87b0d8 100644
                      }
                  }
                  result.push_back((llama_token) row[predecessor]);
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f35..88d36730c 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -76,6 +76,10 @@ struct common_speculative_draft_params {
+     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
+     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
+ 
++    // g0lden: chance that each drafted token is accepted once the ones before it are (draft-dflash2). An entry depends only on
++    // the tokens before it, never on its own token, so a caller may cut the draft by it and the output distribution stays exact
++    std::vector<float> * result_acc = nullptr;
++
+     // the target's temp and seed, read only when the drafter samples probabilistically
+     float    temp = 1.0f;
+     uint32_t seed = LLAMA_DEFAULT_SEED;
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
 index 7eb493455..e6791f88d 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
@@ -389,10 +495,10 @@ index 24d8518ec..6094482ed 100644
          return false;
 diff --git a/ggml/src/ggml-cuda/g0-fattn-kernels.cuh b/ggml/src/ggml-cuda/g0-fattn-kernels.cuh
 new file mode 100644
-index 000000000..87083a817
+index 000000000..fe2684193
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g0-fattn-kernels.cuh
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,404 @@
 +#pragma once
 +// g0lden flash attention with GQA 16 and head size 128 (Muse Glimmer), RDNA3 f16 WMMA.
 +// Block = one KV head x one KV slice x 16 query tokens; wave w = one token with its 16 q heads as WMMA rows, so K/V are read once
@@ -578,13 +684,56 @@ index 000000000..87083a817
 +#ifndef G0_FA_VGPR
 +#define G0_FA_VGPR 192
 +#endif
-+template <int KT, int VT>
++// Key chunks that at least one of 16 tokens attends to, for a pool shared by several chats.
++// flags[token block][chunk]; grid (chunks/32, token blocks), block 512: thread = (chunk of 32, token of 16)
++static __global__ void g0_fattn_chunk_flags(const _Float16 * __restrict__ mask, int64_t m_s1, int n_tokens, int n_kv, int n_ch,
++                                            uint8_t * __restrict__ flags) {
++    __shared__ uint8_t any[32][16];
++    const int tid = threadIdx.x, c = tid & 31, t = tid >> 5, ch = blockIdx.x * 32 + c, tok = blockIdx.y * 16 + t;
++    bool a = false;
++    if (ch < n_ch && tok < n_tokens) {
++        const uint32_t * row = reinterpret_cast<const uint32_t *>(mask + (int64_t) tok * m_s1 + ch * G0_FA_CH);
++        const int n = min(G0_FA_CH, n_kv - ch * G0_FA_CH) / 2;  // n_kv is a multiple of 256
++        // a masked key is -inf (0xFC00)
++        for (int j = 0; j < n; ++j) a |= row[j] != 0xFC00FC00u;
++    }
++    any[c][t] = a;
++    __syncthreads();
++    if (t == 0 && ch < n_ch) {
++        bool r = false;
++        for (int j = 0; j < 16; ++j) r |= any[c][j];
++        flags[(int64_t) blockIdx.y * n_ch + ch] = r;
++    }
++}
++
++// list[token block] = its chunks in order, count[token block]. grid token blocks, block 512
++static __global__ void g0_fattn_chunk_list(const uint8_t * __restrict__ flags, int n_ch, uint16_t * __restrict__ list,
++                                           int * __restrict__ count) {
++    __shared__ int cnt[512];
++    const int tid = threadIdx.x, b = blockIdx.x, per = (n_ch + 511) / 512;
++    const int c0 = min(n_ch, tid * per), c1 = min(n_ch, c0 + per);
++    const uint8_t * f = flags + (int64_t) b * n_ch;
++    int n = 0;
++    for (int c = c0; c < c1; ++c) n += f[c];
++    cnt[tid] = n;
++    __syncthreads();
++    int at = 0;
++    for (int i = 0; i < tid; ++i) at += cnt[i];
++    if (tid == 511) count[b] = at + n;
++    for (int c = c0; c < c1; ++c) {
++        if (f[c]) list[(int64_t) b * n_ch + at++] = (uint16_t) c;
++    }
++}
++
++// LIST: the slices divide the chunks of list[token block] instead of all keys
++template <int KT, int VT, bool LIST>
 +static __global__ __launch_bounds__(512) __attribute__((amdgpu_num_vgpr(G0_FA_VGPR))) void g0_fattn_gqa16(
 +        const _Float16 * __restrict__ QH,
 +        const char * __restrict__ K, int64_t k_s1, int64_t k_s2,
 +        const char * __restrict__ V, int64_t v_s1, int64_t v_s2,
 +        const _Float16 * __restrict__ mask, int64_t m_s1,
 +        int n_tokens, int n_kv, int keys_per_split,
++        const uint16_t * __restrict__ list, const int * __restrict__ count, int n_ch,
 +        float * __restrict__ part_o, float2 * __restrict__ part_ml) {
 +#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
 +    __shared__ __attribute__((aligned(16))) _Float16 Ks[2][G0_FA_CH][G0_FA_KP];
@@ -595,7 +744,13 @@ index 000000000..87083a817
 +    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
 +    const int r = lane & 15, hi = lane >> 4;
 +    const int kvh = blockIdx.x, split = blockIdx.y;
-+    const int k0 = split * keys_per_split, k1 = min(n_kv, k0 + keys_per_split);
++    // kb runs over positions in the list with LIST, over keys without; key_of gives the first key of a chunk
++    const uint16_t * chunks = LIST ? list + (int64_t) blockIdx.z * n_ch : nullptr;
++    const int n_list = LIST ? count[blockIdx.z] : 0;
++    const int k0 = LIST ? (int) ((int64_t) split * n_list / gridDim.y) * G0_FA_CH : split * keys_per_split;
++    const int k1 = LIST ? (int) ((int64_t) (split + 1) * n_list / gridDim.y) * G0_FA_CH : min(n_kv, k0 + keys_per_split);
++    auto key_of = [&](int kb) { return LIST ? (kb < k1 ? (int) chunks[kb / G0_FA_CH] * G0_FA_CH : n_kv) : kb; };
++    const int k_end = LIST ? n_kv : k1;
 +    const int tok0 = blockIdx.z * 16;
 +    const bool active = tok0 + wave < n_tokens;
 +    const int tok = active ? tok0 + wave : tok0, head0 = kvh * 16;
@@ -620,7 +775,7 @@ index 000000000..87083a817
 +            kv[i] = g0_fu4{0, 0, 0, 0};
 +            vv[i] = g0_fu4{0, 0, 0, 0};
 +            mv[i] = -INFINITY;
-+            if (kk < k1) {
++            if (kk < k_end) {
 +                kv[i] = g0_kv_load<KT>(K + kvh * k_s2 + kk * k_s1, lpart);
 +                vv[i] = g0_kv_load<VT>(V + kvh * v_s2 + kk * v_s1, lpart);
 +                if (tok0 + lpart < n_tokens) mv[i] = mask ? (float) mask[(int64_t) (tok0 + lpart) * m_s1 + kk] * LOG2E : 0.f;
@@ -643,13 +798,13 @@ index 000000000..87083a817
 +
 +    g0_fu4 kv[NL], vv[NL];
 +    float mv[NL];
-+    load(k0, kv, vv, mv);
++    load(key_of(k0), kv, vv, mv);
 +    store(0, kv, vv, mv);
 +    __syncthreads();
 +    int buf = 0;
 +    for (int kb = k0; kb < k1; kb += G0_FA_CH, buf ^= 1) {
 +        const bool more = kb + G0_FA_CH < k1;
-+        if (more) load(kb + G0_FA_CH, kv, vv, mv);
++        if (more) load(key_of(kb + G0_FA_CH), kv, vv, mv);
 +        // window layers: a chunk outside the window of this token is masked for all heads
 +        float mk_max = -INFINITY;
 +        if (active) {
@@ -1435,10 +1590,10 @@ index 000000000..e391722e5
 +}
 diff --git a/ggml/src/ggml-cuda/g0-w4a8.cu b/ggml/src/ggml-cuda/g0-w4a8.cu
 new file mode 100644
-index 000000000..e37fc5d69
+index 000000000..1ed3c9561
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g0-w4a8.cu
-@@ -0,0 +1,781 @@
+@@ -0,0 +1,848 @@
 +// g0lden: W4A8 products for uniform-scale Q4_K weights on RDNA3 (iu8 WMMA). See g0-w4a8-kernels.cuh.
 +
 +#include "g0-w4a8.cuh"
@@ -1447,6 +1602,9 @@ index 000000000..e37fc5d69
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
++#include <algorithm>
++#include <array>
++#include <map>
 +#include <mutex>
 +#include <atomic>
 +#include <unordered_map>
@@ -1942,7 +2100,8 @@ index 000000000..e37fc5d69
 +    const ggml_tensor * top    = nullptr;
 +};
 +static std::unordered_map<const void *, g0_shortlist> g0_shortlists;  // by backend context
-+constexpr int G0_SL_N = 16, G0_SL_K = 64;
++// 4 draft blocks at once (one per chat), at most G0_SL_STEP rows per product
++constexpr int G0_SL_N = 64, G0_SL_STEP = 32, G0_SL_K = 64;
 +
 +static g0_shortlist & g0_shortlist_of(ggml_backend_cuda_context & ctx) {
 +    std::lock_guard<std::mutex> lock(g0_mutex);
@@ -1986,7 +2145,7 @@ index 000000000..e37fc5d69
 +    }
 +    // calibration data for muse/make-shortlist.py: the head's input rows (f32), appended per call. Needs GGML_CUDA_DISABLE_GRAPHS=1
 +    static FILE * dump = getenv("G0LDEN_SHORTLIST_DUMP") ? fopen(getenv("G0LDEN_SHORTLIST_DUMP"), "wb") : nullptr;
-+    if (dump && N == G0_SL_N) {
++    if (dump && N == 16) {
 +        std::vector<float> rows((size_t) (N * K));
 +        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
 +        CUDA_CHECK(cudaMemcpy(rows.data(), h->data, rows.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -2009,42 +2168,47 @@ index 000000000..e37fc5d69
 +    sl.n      = (int) N;
 +
 +    cudaStream_t stream = ctx.stream();
-+    const int n_pad = g0_n_pad((int) N), G = (int) (K / G0_QK), GR = (int) (R / G0_QK), n = (int) N;
-+    ggml_cuda_pool_alloc<int8_t> x8_pool(ctx.pool());
-+    ggml_cuda_pool_alloc<float2> xq_pool(ctx.pool());
-+    int8_t * x8 = nullptr;
-+    float2 * xq = nullptr;
-+    bool     hit = false;
-+    if (!g0_act_cache(ctx, h, n_pad, &x8, &xq, &hit)) {
-+        x8 = x8_pool.alloc((size_t) n_pad * K);
-+        xq = xq_pool.alloc((size_t) n_pad * G);
++    const int G = (int) (K / G0_QK), GR = (int) (R / G0_QK);
++    for (int row = 0; row < (int) N; row += G0_SL_STEP) {
++        const int n = std::min((int) N - row, G0_SL_STEP), n_pad = g0_n_pad(n);
++        ggml_cuda_pool_alloc<int8_t> x8_pool(ctx.pool());
++        ggml_cuda_pool_alloc<float2> xq_pool(ctx.pool());
++        int8_t * x8 = nullptr;
++        float2 * xq = nullptr;
++        bool     hit = false;
++        if (n < (int) N || !g0_act_cache(ctx, h, n_pad, &x8, &xq, &hit)) {
++            x8 = x8_pool.alloc((size_t) n_pad * K);
++            xq = xq_pool.alloc((size_t) n_pad * G);
++        }
++        if (!hit) {
++            g0_act_quant<float><<<dim3(G, n_pad), 256, 0, stream>>>((const float *) h->data + (int64_t) row * (h->nb[1] / 4), h->nb[1] / 4, (int) K, n, x8, xq);
++        }
++        ggml_cuda_pool_alloc<float>  z(ctx.pool(), (size_t) n * R);
++        ggml_cuda_pool_alloc<int8_t> z8(ctx.pool(), (size_t) n_pad * R);
++        ggml_cuda_pool_alloc<float2> zq(ctx.pool(), (size_t) n_pad * GR);
++        ggml_cuda_pool_alloc<float>  coarse(ctx.pool(), (size_t) n * M);
++        g0_jobs jobs = {};
++        jobs.n = 1;
++        jobs.W[0] = (const uint8_t *) P->data;
++        jobs.dst[0] = z.get();
++        jobs.stride[0] = R;
++        jobs.end[0] = (int) (R / 16);
++        g0_launch_mm<1, 4>(ctx, jobs, (int) K, x8, xq, n, n_pad);
++        g0_act_quant<float><<<dim3(GR, n_pad), 256, 0, stream>>>(z.get(), R, (int) R, n, z8.get(), zq.get());
++        jobs.W[0] = (const uint8_t *) C->data;
++        jobs.dst[0] = coarse.get();
++        jobs.stride[0] = M;
++        jobs.end[0] = (int) (M / 16);
++        g0_launch_mm<1, 8>(ctx, jobs, (int) R, z8.get(), zq.get(), n, n_pad);
++        int * hist = sl.hist + (int64_t) row * G0_SL_CHUNKS * G0_SL_BINS, * thr = sl.thr + row, * count = sl.thr + G0_SL_N + row;
++        int * ids = sl.ids + (int64_t) row * G0_SL_CAP;
++        float * score = sl.score + (int64_t) row * G0_SL_CAP;
++        g0_sl_hist<<<dim3(G0_SL_CHUNKS, n), 256, 0, stream>>>(coarse.get(), (int) M, hist);
++        g0_sl_threshold<<<n, 128, 0, stream>>>(hist, thr, count);
++        g0_sl_collect<<<dim3(G0_SL_CHUNKS, n), 256, 0, stream>>>(coarse.get(), (int) M, thr, count, ids);
++        g0_sl_score<<<dim3(G0_SL_CAP / 8, n), 256, 0, stream>>>((const uint8_t *) W->data, (int) K, x8, xq, count, ids, score);
++        g0_sl_topk<<<n, G0_SL_CAP, 0, stream>>>(count, ids, score, sl.k, sl.top_id + row * sl.k, sl.top_score + row * sl.k);
 +    }
-+    if (!hit) {
-+        g0_act_quant<float><<<dim3(G, n_pad), 256, 0, stream>>>((const float *) h->data, h->nb[1] / 4, (int) K, n, x8, xq);
-+    }
-+    ggml_cuda_pool_alloc<float>  z(ctx.pool(), (size_t) N * R);
-+    ggml_cuda_pool_alloc<int8_t> z8(ctx.pool(), (size_t) n_pad * R);
-+    ggml_cuda_pool_alloc<float2> zq(ctx.pool(), (size_t) n_pad * GR);
-+    ggml_cuda_pool_alloc<float>  coarse(ctx.pool(), (size_t) N * M);
-+    g0_jobs jobs = {};
-+    jobs.n = 1;
-+    jobs.W[0] = (const uint8_t *) P->data;
-+    jobs.dst[0] = z.get();
-+    jobs.stride[0] = R;
-+    jobs.end[0] = (int) (R / 16);
-+    g0_launch_mm<1, 4>(ctx, jobs, (int) K, x8, xq, n, n_pad);
-+    g0_act_quant<float><<<dim3(GR, n_pad), 256, 0, stream>>>(z.get(), R, (int) R, n, z8.get(), zq.get());
-+    jobs.W[0] = (const uint8_t *) C->data;
-+    jobs.dst[0] = coarse.get();
-+    jobs.stride[0] = M;
-+    jobs.end[0] = (int) (M / 16);
-+    g0_launch_mm<1, 8>(ctx, jobs, (int) R, z8.get(), zq.get(), n, n_pad);
-+    int * count = sl.thr + G0_SL_N;
-+    g0_sl_hist<<<dim3(G0_SL_CHUNKS, n), 256, 0, stream>>>(coarse.get(), (int) M, sl.hist);
-+    g0_sl_threshold<<<n, 128, 0, stream>>>(sl.hist, sl.thr, count);
-+    g0_sl_collect<<<dim3(G0_SL_CHUNKS, n), 256, 0, stream>>>(coarse.get(), (int) M, sl.thr, count, sl.ids);
-+    g0_sl_score<<<dim3(G0_SL_CAP / 8, n), 256, 0, stream>>>((const uint8_t *) W->data, (int) K, x8, xq, count, sl.ids, sl.score);
-+    g0_sl_topk<<<n, G0_SL_CAP, 0, stream>>>(count, sl.ids, sl.score, sl.k, sl.top_id, sl.top_score);
 +    CUDA_CHECK(cudaGetLastError());
 +    return 1;
 +}
@@ -2140,6 +2304,51 @@ index 000000000..e37fc5d69
 +
 +#if G0_W4A8_DEVICE
 +#include "g0-fattn-kernels.cuh"
++
++// The chunk list of a mask, made once per graph run and shared by the layers. Two masks per context (global, window) and one
++// buffer set for each; a context runs one graph at a time, and its stream keeps the order.
++struct g0_chunk_list {
++    const void * mask = nullptr;
++    uint64_t eval = 0;
++    int n_tokens = 0, n_kv = 0, n_ch = 0;
++    size_t cap_flags = 0, cap_blocks = 0;
++    uint8_t * flags = nullptr;
++    uint16_t * list = nullptr;
++    int * count = nullptr;
++};
++
++static const g0_chunk_list * g0_chunk_list_get(ggml_backend_cuda_context & ctx, const ggml_tensor * mask, int n_tokens, int n_kv) {
++    static std::mutex mtx;
++    static std::map<const void *, std::array<g0_chunk_list, 2>> all;
++    std::lock_guard<std::mutex> lock(mtx);
++    const uint64_t eval = g0_eval.load();
++    auto & lists = all[&ctx];
++    for (auto & l : lists) {
++        if (l.mask == mask->data && l.eval == eval && l.n_tokens == n_tokens && l.n_kv == n_kv) {
++            return &l;
++        }
++    }
++    g0_chunk_list & l = lists[0].eval <= lists[1].eval && lists[0].eval != eval ? lists[0] : lists[1];
++    const int n_ch = (n_kv + G0_FA_CH - 1) / G0_FA_CH, blocks = (n_tokens + 15) / 16;
++    const size_t need = (size_t) n_ch * blocks;
++    if (need > l.cap_flags || (size_t) blocks > l.cap_blocks) {
++        // room for 512K cells and a prompt step at once. Outgrown buffers are not freed: a captured graph still points to them
++        l.cap_flags = std::max({ need * 2, l.cap_flags, (size_t) (524288 / G0_FA_CH) * 40 });
++        l.cap_blocks = std::max({ (size_t) blocks * 2, l.cap_blocks, (size_t) 160 });
++        CUDA_CHECK(cudaMalloc(&l.flags, l.cap_flags));
++        CUDA_CHECK(cudaMalloc(&l.list, l.cap_flags * sizeof(uint16_t)));
++        CUDA_CHECK(cudaMalloc(&l.count, l.cap_blocks * sizeof(int)));
++    }
++    l.mask = mask->data;
++    l.eval = eval;
++    l.n_tokens = n_tokens;
++    l.n_kv = n_kv;
++    l.n_ch = n_ch;
++    g0_fattn_chunk_flags<<<dim3((n_ch + 31) / 32, blocks), 512, 0, ctx.stream()>>>((const _Float16 *) mask->data, mask->nb[1] / 2,
++        n_tokens, n_kv, n_ch, l.flags);
++    g0_fattn_chunk_list<<<blocks, 512, 0, ctx.stream()>>>(l.flags, n_ch, l.list, l.count);
++    return &l;
++}
 +#endif
 +
 +bool ggml_cuda_g0_fattn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -2190,26 +2399,39 @@ index 000000000..e37fc5d69
 +        return false;
 +    }
 +    cudaStream_t stream = ctx.stream();
++    // a pool shared by several chats: read only the key chunks that some of the 16 tokens of a block attend to
++    static const bool use_list = [] {
++        const char * e = getenv("G0LDEN_FA_LIST");
++        return !(e && e[0] == '0');
++    }();
++    const int n_own = ggml_get_op_params_i32(dst, 15);
++    const g0_chunk_list * cl = use_list && n_own > 0 && mask && n_kv % 256 == 0 ? g0_chunk_list_get(ctx, mask, n_tokens, n_kv) : nullptr;
++    const int n_read = cl ? std::min(n_kv, std::max(n_own, 1)) : n_kv;
 +    // few tokens: about 40 slices per KV head, enough blocks for all WGPs and few partial results to merge;
 +    // more tokens bring their own blocks, so fewer slices
 +    const int chunks = (n_tokens + 15) / 16;
 +    const int want   = chunks == 1 ? 40 : std::max(1, (240 + n_head_kv * chunks - 1) / (n_head_kv * chunks));
-+    int kps = (n_kv + want - 1) / want;
++    int kps = (n_read + want - 1) / want;
 +    kps = std::max(128, (kps + 63) / 64 * 64);
-+    const int splits = (n_kv + kps - 1) / kps;
++    const int splits = (n_read + kps - 1) / kps;
 +    const int n_rows = n_head * n_tokens;
 +    ggml_cuda_pool_alloc<float>  part_o(ctx.pool(), (size_t) splits * n_rows * G0_FA_D);
 +    ggml_cuda_pool_alloc<float2> part_ml(ctx.pool(), (size_t) splits * n_rows);
 +    const float scale_log2 = scale * 1.4426950408889634f;
 +    ggml_cuda_pool_alloc<_Float16> qh(ctx.pool(), (size_t) n_rows * G0_FA_D);
 +    g0_fattn_q_f16<<<n_rows, G0_FA_D, 0, stream>>>((const float *) Q->data, Q->nb[1] / 4, Q->nb[2] / 4, n_tokens, scale_log2, qh.get());
-+    auto * kernel = kt == G0_KV_F16 ? (vt == G0_KV_F16 ? g0_fattn_gqa16<G0_KV_F16, G0_KV_F16> : g0_fattn_gqa16<G0_KV_F16, G0_KV_Q4_1>)
-+                                    : (vt == G0_KV_F16 ? g0_fattn_gqa16<G0_KV_Q4_1, G0_KV_F16> : g0_fattn_gqa16<G0_KV_Q4_1, G0_KV_Q4_1>);
++    auto * kernel = kt == G0_KV_F16 ? (vt == G0_KV_F16 ? g0_fattn_gqa16<G0_KV_F16, G0_KV_F16, false> : g0_fattn_gqa16<G0_KV_F16, G0_KV_Q4_1, false>)
++                                    : (vt == G0_KV_F16 ? g0_fattn_gqa16<G0_KV_Q4_1, G0_KV_F16, false> : g0_fattn_gqa16<G0_KV_Q4_1, G0_KV_Q4_1, false>);
++    if (cl) {
++        kernel = kt == G0_KV_F16 ? (vt == G0_KV_F16 ? g0_fattn_gqa16<G0_KV_F16, G0_KV_F16, true> : g0_fattn_gqa16<G0_KV_F16, G0_KV_Q4_1, true>)
++                                 : (vt == G0_KV_F16 ? g0_fattn_gqa16<G0_KV_Q4_1, G0_KV_F16, true> : g0_fattn_gqa16<G0_KV_Q4_1, G0_KV_Q4_1, true>);
++    }
 +    kernel<<<dim3(n_head_kv, splits, chunks), 512, 0, stream>>>(qh.get(),
 +        (const char *) K->data, K->nb[1], K->nb[2],
 +        (const char *) V->data, V->nb[1], V->nb[2],
 +        mask ? (const _Float16 *) mask->data : nullptr, mask ? mask->nb[1] / 2 : 0,
-+        n_tokens, n_kv, kps, part_o.get(), part_ml.get());
++        n_tokens, n_kv, kps, cl ? cl->list : nullptr, cl ? cl->count : nullptr, cl ? cl->n_ch : 0,
++        part_o.get(), part_ml.get());
 +    g0_fattn_combine<<<n_rows, G0_FA_D, 0, stream>>>(part_o.get(), part_ml.get(), splits, n_rows, n_tokens,
 +        (float *) dst->data, dst->nb[1] / 4, dst->nb[2] / 4);
 +    CUDA_CHECK(cudaGetLastError());
@@ -2491,6 +2713,48 @@ index a6b6bffca..7c4f2ed0a 100644
      LLM_TENSOR_DFLASH_CTX_MIX,
      LLM_TENSOR_DFLASH_CTX_NORM,
      LLM_TENSOR_DFLASH_ATTN_K_CTX,
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 167a13688..b09b670f1 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -28,6 +28,9 @@
+ #include <string>
+ #include <unordered_set>
+ 
++// op_params index of a flash attention: about how many of its keys the queries attend to, 0 = nearly all (g0-w4a8.cu)
++#define G0_FA_PARAM_KV_OWN 15
++
+ // dedup helpers
+ 
+ static ggml_tensor * build_attn_inp_kq_mask(
+@@ -47,6 +50,9 @@ static ggml_tensor * build_attn_inp_kq_mask(
+     ggml_set_input(res);
+     ggml_set_name(res, "attn_inp_kq_mask");
+ 
++    // g0lden: build_attn_mha passes this on to the attention kernel
++    res->op_params[G0_FA_PARAM_KV_OWN] = (int32_t) mctx->get_n_kv_own();
++
+     return res;
+ }
+ 
+@@ -65,6 +71,7 @@ static bool can_reuse_kq_mask(
+     res &= (kq_mask->ne[1] == n_tokens/n_stream);
+     res &= (kq_mask->ne[2] == 1);
+     res &= (kq_mask->ne[3] == n_stream);
++    res &= (kq_mask->op_params[G0_FA_PARAM_KV_OWN] > 0) == (mctx->get_n_kv_own() > 0);
+ 
+     return res;
+ }
+@@ -3314,6 +3321,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
+                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+         }
++        if (kq_mask && kq_mask->op == GGML_OP_NONE) {
++            cur->op_params[G0_FA_PARAM_KV_OWN] = kq_mask->op_params[G0_FA_PARAM_KV_OWN];
++        }
+         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
+ 
+         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
 index 8ce8e0165..6c27a5df5 100644
 --- a/src/llama-kv-cache-iswa.cpp
@@ -2523,6 +2787,197 @@ index 8ce8e0165..6c27a5df5 100644
              v_trans, offload, unified, size_swa, n_seq_max,
              hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
  }
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 129bb6da5..bb3b72c04 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -932,7 +932,133 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
+     return updated;
+ }
+ 
++// Chats that decode together would otherwise interleave their cells, and attention reads the pool in chunks of keys: every
++// chunk that holds one cell of a chat is read for it. Extents keep the chats apart, so a chat reads little more than its own
++// cells, and a cleared chat leaves whole extents free.
++bool llama_kv_cache::find_slot_extents(const llama_ubatch & ubatch, slot_info & res) const {
++    const uint32_t n_ext = 256;
++
++    const auto & cells = v_cells[0];
++    const uint32_t n_cells = cells.size()/n_ext*n_ext;
++
++    g0_seq_extent.resize(LLAMA_MAX_SEQ, UINT32_MAX);
++
++    res.s0 = 0;
++    res.s1 = 0;
++    res.resize(1);
++    res.strm[0] = 0;
++    res.idxs[0].assign(ubatch.n_tokens, 0);
++
++    // cells free for the sequence: the first one of the extent, UINT32_MAX if there is none or another sequence is in it
++    const auto first_free = [&](uint32_t beg, llama_seq_id seq_id) {
++        uint32_t first = UINT32_MAX;
++        for (uint32_t j = beg; j < beg + n_ext; ++j) {
++            if (cells.is_empty(j)) {
++                first = std::min(first, j);
++            } else if (cells.seq_count(j) != 1 || !cells.seq_has(j, seq_id)) {
++                return UINT32_MAX;
++            }
++        }
++        return first;
++    };
++
++    // extents given out in this call: their cells still look empty
++    std::vector<uint32_t> taken;
++
++    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
++        const llama_seq_id seq_id = ubatch.seq_id_unq[s];
++
++        uint32_t & ext = g0_seq_extent[seq_id];
++        if (ext != UINT32_MAX && (cells.seq_pos_max(seq_id) < 0 || first_free(ext, seq_id) == UINT32_MAX)) {
++            ext = UINT32_MAX;
++        }
++        if (ext != UINT32_MAX) {
++            taken.push_back(ext);
++        }
++    }
++
++    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
++        const llama_seq_id seq_id = ubatch.seq_id_unq[s];
++
++        uint32_t & ext = g0_seq_extent[seq_id];
++        uint32_t   cur = ext; // next cell to test
++        uint32_t   end = ext == UINT32_MAX ? ext : ext + n_ext;
++        uint32_t   next = 0;  // first extent not searched yet
++
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            if (ubatch.n_seq_id[i] != 1) {
++                return false;
++            }
++            if (ubatch.seq_id[i][0] != seq_id) {
++                continue;
++            }
++
++            while (cur != end && !cells.is_empty(cur)) {
++                ++cur;
++            }
++
++            while (cur == end) {
++                // the first extent with room and no cell of another sequence
++                if (next >= n_cells) {
++                    return false;
++                }
++
++                const uint32_t beg = next;
++                next += n_ext;
++
++                if (std::find(taken.begin(), taken.end(), beg) != taken.end()) {
++                    continue;
++                }
++
++                const uint32_t first = first_free(beg, seq_id);
++                if (first != UINT32_MAX) {
++                    taken.push_back(beg);
++                    ext = beg;
++                    cur = first;
++                    end = beg + n_ext;
++                }
++            }
++
++            res.idxs[0][i] = cur++;
++        }
++    }
++
++    return true;
++}
++
++uint32_t llama_kv_cache::get_n_kv_own(const llama_ubatch & ubatch, uint32_t n_kv) const {
++    if (n_stream != 1 || n_seq_max < 2 || n_kv < 1024) {
++        return 0;
++    }
++
++    const auto & cells = v_cells[0];
++
++    uint32_t n_own = 0;
++    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
++        const llama_pos p0 = cells.seq_pos_min(ubatch.seq_id_unq[s]);
++        const llama_pos p1 = cells.seq_pos_max(ubatch.seq_id_unq[s]);
++
++        n_own += p0 < 0 ? 0 : p1 - p0 + 1;
++    }
++
++    // the tokens of a prompt come in long runs of one sequence, which do not attend to the other chats of the ubatch either
++    if (ubatch.n_seqs_unq > 1 && ubatch.n_tokens > 32*ubatch.n_seqs_unq) {
++        return std::max(1u, std::min(n_own, n_kv));
++    }
++
++    return n_own + 1024 < n_kv ? std::max(1u, n_own) : 0;
++}
++
+ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
++    // a window cache reuses the cells that left the window, its size stays small
++    if (!cont && n_stream == 1 && n_seq_max > 1 && n_swa == 0) {
++        slot_info res;
++        if (find_slot_extents(ubatch, res)) {
++            return res;
++        }
++        // the pool is nearly full: any free cell
++    }
++
+ 
+     if (debug > 0) {
+         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+@@ -3197,6 +3323,7 @@ bool llama_kv_cache_context::apply() {
+     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+     n_kv      = kv->get_n_kv(sinfos[i_cur]);
+     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
++    n_kv_own  = kv->get_n_kv_own(ubatches[i_cur], n_kv);
+ 
+     return true;
+ }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index bf14ad6f2..47ca6400d 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -194,6 +194,9 @@ public:
+ 
+     uint32_t get_n_kv(const slot_info & sinfo) const;
+ 
++    // g0lden: about how many of the n_kv cells the ubatch can attend to, 0 when that is nearly all of them
++    uint32_t get_n_kv_own(const llama_ubatch & ubatch, uint32_t n_kv) const;
++
+     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
+     // the ubatch splits into n_slices groups of tokens with one sequence each
+     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
+@@ -336,6 +339,12 @@ private:
+     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
+     std::vector<uint32_t> v_heads;
+ 
++    // g0lden: the 256-cell extent each sequence of a shared pool is filling (see find_slot_extents)
++    mutable std::vector<uint32_t> g0_seq_extent;
++
++    // cells for the ubatch from extents that hold no other sequence; false if there are not enough
++    bool find_slot_extents(const llama_ubatch & ubatch, slot_info & res) const;
++
+     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
+     llama_kv_cache * other;
+ 
+@@ -430,6 +439,7 @@ public:
+     //
+ 
+     uint32_t get_n_kv() const;
++    uint32_t get_n_kv_own() const { return n_kv_own; }
+     uint32_t get_n_kv_rows() const;
+ 
+     ggml_type type_k() const;
+@@ -506,6 +516,9 @@ private:
+     // as the cache gets filled, the benefit from this heuristic disappears
+     int32_t n_kv;
+ 
++    // see llama_kv_cache::get_n_kv_own
++    uint32_t n_kv_own = 0;
++
+     // see llama_kv_cache::get_n_kv_rows
+     uint32_t n_kv_rows = 0;
+ };
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 74a1036b3..c65ae95b9 100644
 --- a/src/llama-model.cpp
@@ -2741,11 +3196,390 @@ index 88311adb0..bb1b7144e 100644
              cb(gate, "attn_gate_proj", il);
  
              gate = ggml_sigmoid(ctx0, gate);
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index e14f414f8..ff330b8bd 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -705,8 +705,73 @@ static void test_server_slot_sched_donor(testing & t) {
+     }
+ }
+ 
++// chats that share one pool: a request goes to the slot that has the fewest tokens to read again
++static void test_server_slot_sched_shared_pool(testing & t) {
++    auto make_tokens = [](size_t n_same, size_t n, llama_token seed) {
++        llama_tokens res(n);
++        for (size_t i = 0; i < n; i++) {
++            res[i] = i < n_same ? (llama_token) (i % 1000) : (llama_token) (seed + i % 1000);
++        }
++        return server_tokens(res, false);
++    };
++
++    std::vector<std::unique_ptr<server_prompt>> prompts;
++    auto make_info = [&](int id, server_tokens tokens, int32_t last_user_end, int64_t t_last_used) {
++        prompts.push_back(std::make_unique<server_prompt>());
++        prompts.back()->tokens        = std::move(tokens);
++        prompts.back()->last_user_end = last_user_end;
++        server_slot_info res;
++        res.id          = id;
++        res.t_last_used = t_last_used;
++        res.prompt      = prompts.back().get();
++        return res;
++    };
++
++    server_slot_sched sched;
++    sched.slot_prompt_similarity = 0.1f;
++    sched.shared_pool            = true;
++
++    const auto plan = [&](const std::vector<server_slot_info> & slots, server_tokens tokens) {
++        server_task task(SERVER_TASK_TYPE_COMPLETION);
++        task.tokens = std::move(tokens);
++        return sched.select(slots, task, {}, nullptr);
++    };
++    const auto pick = [&](const std::vector<server_slot_info> & slots, server_tokens tokens) {
++        return plan(slots, std::move(tokens)).id_slot;
++    };
++
++    // a long chat with a 5000-token head (system prompt, tools), an empty slot, a short chat
++    const auto a = make_info(0, make_tokens(5000, 50000, 2000), 49000, 10);
++    const auto e = make_info(1, make_tokens(0, 0, 0), -1, -1);
++    const auto b = make_info(2, make_tokens(5000, 7000, 3000), 6000, 20);
++
++    t.assert_equal("new chat with the same head: the empty slot", 1, pick({ a, e, b }, make_tokens(5000, 5500, 4000)));
++    t.assert_equal("the long chat goes on",                       0, pick({ a, e, b }, make_tokens(5000, 50500, 2000)));
++    t.assert_equal("the short chat goes on",                      2, pick({ a, e, b }, make_tokens(5000, 7200, 3000)));
++    t.assert_equal("no empty slot: the short chat leaves",        2, pick({ a, b }, make_tokens(5000, 5500, 4000)));
++
++    // the short chat has a checkpoint at the end of the head: a new chat gets the head from it, in a slot of its own
++    auto ckpt = std::make_shared<common_prompt_checkpoint>();
++    ckpt->n_tokens = 5000;
++    prompts[2]->checkpoints.push_back(ckpt);
++    const auto p = plan({ a, e, b }, make_tokens(5000, 5500, 4000));
++    t.assert_equal("new chat, head from another one: slot",     1,    p.id_slot);
++    t.assert_equal("new chat, head from another one: donor",    2,    p.id_donor);
++    t.assert_equal("new chat, head from another one: n_tokens", 5000, (int) p.n_donor);
++    t.assert_equal("a chat that goes on needs no donor",        -1,   plan({ a, e, b }, make_tokens(5000, 50500, 2000)).id_donor);
++
++    // 8000 tokens of reasoning after the last user message are dropped from the next prompt: still the same slot
++    const auto r = make_info(0, make_tokens(3000, 11000, 2000), 3000, 10);
++    t.assert_equal("dropped reasoning", 0, pick({ r, e }, make_tokens(3000, 3400, 6000)));
++
++    // a restored head (h0t) has no user message yet, nothing is lost by using it
++    const auto h = make_info(2, make_tokens(5000, 5000, 0), -1, 30);
++    t.assert_equal("restored head", 2, pick({ a, e, h }, make_tokens(5000, 5500, 4000)));
++}
++
+ static void test_server_slot_sched(testing & t) {
+     t.test("donor", test_server_slot_sched_donor);
++    t.test("shared_pool", test_server_slot_sched_shared_pool);
+ }
+ 
+ //
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7907794b1..8732d39d9 100644
+index 7907794b1..04d78c8d4 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -4726,6 +4726,16 @@ private:
+@@ -317,6 +317,9 @@ struct server_slot {
+ 
+     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
+     std::vector<std::vector<llama_token_data>> spec_draft_q;
++
++    // g0lden: estimated chance of each drafted token, see common_speculative_draft_params::result_acc
++    std::vector<float> spec_draft_acc;
+     llama_tokens spec_prompt;
+     std::vector<int32_t> spec_i_batch;
+     common_prompt_checkpoint spec_ckpt;
+@@ -1571,6 +1574,7 @@ private:
+ 
+         // Necessary similarity of prompt for slot selection
+         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
++        slot_sched.shared_pool = params_base.kv_unified && params_base.n_parallel > 1;
+ 
+         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
+ 
+@@ -2150,35 +2154,86 @@ private:
+     }
+ 
+     // return true if at least one slot has been cleared
+-    // TODO: improve logic
+-    //       - smarter decision which slot to clear (LRU or longest prompt?)
+-    //       - move slot to level 2 cache instead of removing?
+-    //       - instead of purging, try to store and resume later?
+-    bool try_clear_idle_slots() {
+-        bool res = false;
+-
++    // g0lden: the pool is full, clear the idle chat that is cheapest to read again: the smallest one that gives the missing
++    // cells, else the largest one (the caller tries again and gets here again). A chat never loses only a part of its context
++    // n_restore: cells a saved chat needs in the slot id_keep, 0 when no chat is being restored
++    bool try_clear_idle_slots(int64_t n_restore = 0, int id_keep = -1) {
+         if (!params_base.kv_unified) {
+-            return res;
++            return false;
++        }
++
++        // cells still wanted: the prompts being read and one step of the chats that generate
++        int64_t n_want = llama_n_batch(ctx_tgt) + n_restore;
++        int64_t n_used = 0;
++        for (const auto & slot : slots) {
++            n_used += slot.prompt.n_tokens();
++            if (slot.is_processing() && slot.state != SLOT_STATE_GENERATING) {
++                n_want += std::max(0, slot.task->n_tokens() - slot.prompt.n_tokens());
++            }
++        }
++        const int64_t n_short = n_want - ((int64_t) llama_n_ctx(ctx_tgt) - n_used);
++        if (n_restore > 0 && n_short <= 0) {
++            return false; // there is room: the file is the problem, no chat has to go for it
+         }
+ 
++        server_slot * best = nullptr;
+         for (auto & slot : slots) {
+-            if (slot.is_processing()) {
++            if (slot.is_processing() || slot.prompt.n_tokens() == 0 || slot.id == id_keep) {
+                 continue;
+             }
++            if (!best) {
++                best = &slot;
++                continue;
++            }
++            const int64_t a = slot.prompt.n_tokens(), b = best->prompt.n_tokens();
++            const bool fits_a = a >= n_short, fits_b = b >= n_short;
++            if (fits_a != fits_b ? fits_a : fits_a ? a < b : a > b) {
++                best = &slot;
++            }
++        }
+ 
+-            if (slot.prompt.n_tokens() > 0) {
+-                SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
++        if (!best) {
++            return false;
++        }
+ 
+-                slot.prompt_clear();
++        SRV_WRN("the shared pool is full: clearing the idle slot %d with %d tokens (%" PRId64 " cells short)\n", best->id, best->prompt.n_tokens(), n_short);
++        best->prompt_clear();
++
++        return true;
++    }
+ 
+-                res = true;
++    // g0lden: a client written for one slot saves and restores slot 0. With several, G0LDEN_SLOT_AUTO=1 takes that as the chat
++    // that ran last (save), or the slot that is cheapest to lose (restore: empty, else the shortest idle chat). A request for
++    // slot 0 is matched to its chat like one without a slot
++    static bool g0_slot_auto() {
++        static const bool on = [] {
++            const char * e = getenv("G0LDEN_SLOT_AUTO");
++            return e && e[0] == '1';
++        }();
++        return on;
++    }
+ 
+-                // clear slots one by one
+-                break;
++    int slot_action_id(int id_slot, bool is_save) const {
++        if (!g0_slot_auto() || id_slot != 0 || slots.size() < 2) {
++            return id_slot;
++        }
++
++        const server_slot * best = nullptr;
++        for (const auto & slot : slots) {
++            if (slot.is_processing()) {
++                continue;
++            }
++            const int n = slot.prompt.n_tokens();
++            if (is_save) {
++                if (n > 0 && (!best || slot.t_last_used > best->t_last_used)) {
++                    best = &slot;
++                }
++            } else if (!best || n < best->prompt.n_tokens() || (n == best->prompt.n_tokens() && slot.t_last_used < best->t_last_used)) {
++                best = &slot;
+             }
+         }
+ 
+-        return res;
++        return best ? best->id : id_slot;
+     }
+ 
+     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
+@@ -2266,12 +2321,18 @@ private:
+ 
+         slot.prompt.n_system = -1;
+         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
++        slot.prompt.last_user_end = -1;
+         for (const auto & span : task.params.message_spans.spans) {
+             if (span.role == COMMON_CHAT_ROLE_USER) {
+                 slot.prompt.n_system = (int32_t) span.pos;
+                 break;
+             }
+         }
++        for (const auto & span : task.params.message_spans.spans) {
++            if (span.role == COMMON_CHAT_ROLE_USER) {
++                slot.prompt.last_user_end = (int32_t) (span.pos + span.len);
++            }
++        }
+ 
+         if (!task.tokens.validate(ctx_tgt)) {
+             send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
+@@ -3013,12 +3074,17 @@ private:
+ 
+         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+             // make room for the new checkpoint, if needed
+-            const auto & cur = *slot.prompt.checkpoints.front();
++            // g0lden: with a shared pool the one after the system prompt stays, new chats take that part from it
++            auto it = slot.prompt.checkpoints.begin();
++            if (slot_sched.shared_pool && slot.prompt.checkpoints.size() > 1 && (*it)->n_tokens <= slot.prompt.n_system) {
++                ++it;
++            }
++            const auto & cur = **it;
+ 
+             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+ 
+-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
++            slot.prompt.checkpoints.erase(it);
+         }
+ 
+         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+@@ -3305,6 +3371,10 @@ private:
+ 
+                     const int id_task = task.id;
+ 
++                    if (g0_slot_auto() && slots.size() > 1 && task.id_slot == 0) {
++                        task.id_slot = -1;
++                    }
++
+                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+ 
+                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
+@@ -3344,6 +3414,16 @@ private:
+                         update_prompt_cache(*slot, task);
+                     }
+ 
++                    if (plan.id_donor != -1 && !task.is_parent()) {
++                        server_slot & other = *get_slot_by_id(plan.id_donor);
++                        // the prompt cache may have brought a longer start
++                        if ((int32_t) slot->prompt.tokens.get_common_prefix(task.tokens) < plan.n_donor) {
++                            SLT_INF(*slot, "sharing the first %d tokens of the prompt with slot %d\n", plan.n_donor, other.id);
++                            // the launch cuts the copy back to the checkpoint, only the cells before it stay shared
++                            other.copy_prefix_to(*slot, plan.n_donor, true);
++                        }
++                    }
++
+                     const auto donor = find_donor(*slot, task);
+ 
+                     if (task.is_parent()) {
+@@ -3502,7 +3582,7 @@ private:
+                 } break;
+             case SERVER_TASK_TYPE_SLOT_SAVE:
+                 {
+-                    const int id_slot = task.slot_action.id_slot;
++                    const int id_slot = slot_action_id(task.slot_action.id_slot, true);
+                     server_slot * slot = get_slot_by_id(id_slot);
+                     if (slot == nullptr) {
+                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+@@ -3564,7 +3644,7 @@ private:
+                 } break;
+             case SERVER_TASK_TYPE_SLOT_RESTORE:
+                 {
+-                    const int id_slot = task.slot_action.id_slot;
++                    const int id_slot = slot_action_id(task.slot_action.id_slot, false);
+                     server_slot * slot = get_slot_by_id(id_slot);
+                     if (slot == nullptr) {
+                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+@@ -3588,8 +3668,17 @@ private:
+                         llama_tokens packed;
+                         nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
+                         if (nread != 0) {
++                            // this call only read the number of tokens
++                            const int64_t n_need = n_packed;
+                             packed.resize(std::max<size_t>(1, n_packed));
+                             nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
++                            if (nread == 0) {
++                                // the shared pool may be full of idle chats: the cheapest ones leave until this one fits
++                                slot->prompt_clear();
++                                while (nread == 0 && n_need <= slot->n_ctx && try_clear_idle_slots(n_need, slot->id)) {
++                                    nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
++                                }
++                            }
+                         }
+                         if (nread == 0) {
+                             throw std::runtime_error("No available space in KV cache or invalid slot save file");
+@@ -3608,6 +3697,7 @@ private:
+ 
+                         slot->prompt.clear();
+                         slot->prompt.tokens = std::move(restored);
++                        slot->t_last_used = ggml_time_us();
+                     } catch (const std::exception & err) {
+                         slot->prompt_clear();
+                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
+@@ -4152,6 +4242,9 @@ private:
+         std::vector<server_slot *> generating;
+         std::vector<server_slot *> drafting;
+ 
++        const int  n_generating = (int) std::count_if(slots.begin(), slots.end(), [](const server_slot & s) { return s.state == SLOT_STATE_GENERATING; });
++        const bool share_rows   = spec && n_generating > 1 && g0_draft_rows() > 0;
++
+         // determine which slots are generating and drafting
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+@@ -4184,6 +4277,7 @@ private:
+ 
+                     // stale candidates: a replay never reads them, a new draft refills them
+                     slot.spec_draft_q.clear();
++                    slot.spec_draft_acc.clear();
+ 
+                     if (!slot.spec_draft.empty()) {
+                         // we have a previous (partial) draft to reuse
+@@ -4214,6 +4308,7 @@ private:
+                             /* .prompt   = */ &slot.spec_prompt,
+                             /* .result   = */ &slot.spec_draft,
+                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
++                            /* .result_acc = */ share_rows ? &slot.spec_draft_acc : nullptr,
+                             /* .temp     = */ slot.task->params.sampling.temp,
+                             /* .seed     = */ slot.task->params.sampling.seed,
+                         };
+@@ -4231,6 +4326,10 @@ private:
+             });
+         }
+ 
++        if (share_rows) {
++            share_draft_rows(generating, drafting);
++        }
++
+         // make checkpoints if needed
+         iterate(drafting, [&](server_slot & slot) {
+             auto & draft = slot.spec_draft;
+@@ -4291,12 +4390,21 @@ private:
+         auto & alora_scale       = batch.alora_scale;
+         auto & alora_disabled_id = batch.alora_disabled_id;
+ 
++        // g0lden: while a chat generates, the prompts of the others go in smaller steps, or it would stand still for seconds.
++        // G0LDEN_PROMPT_SHARE sets the rows of such a step, drafts included (the kernels work in 64 rows), 0 does not limit them
++        static const int32_t n_prompt_share = [] {
++            const char * e = getenv("G0LDEN_PROMPT_SHARE");
++            return e ? atoi(e) : 192;
++        }();
++        const int32_t n_batch_fill = n_generating > 0 && params_base.kv_unified && n_prompt_share > 0
++            ? std::min(n_batch, std::max(n_prompt_share, batch.size() + 32)) : n_batch;
++
+         // next, batch any pending prompts without exceeding n_batch
+         if (params_base.cont_batching || batch.size() == 0) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+ 
+             iterate(slots, [&](server_slot & slot) {
+-                if (!add_ok || batch.size() >= n_batch) {
++                if (!add_ok || batch.size() >= n_batch_fill) {
+                     return; // batch is full, skip remaining slots
+                 }
+ 
+@@ -4330,7 +4438,7 @@ private:
+                     }
+ 
+                     // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
+-                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
++                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch_fill) {
+                         const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
+                         add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
+                         slot.prompt.tokens.push_back(cur_tok);
+@@ -4726,6 +4834,16 @@ private:
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                              n_swa > 0);
  
@@ -2762,7 +3596,16 @@ index 7907794b1..8732d39d9 100644
                      // TODO: do the same for all models, then remove process_mtmd_chunk()
                      if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
                          if (!add_prompt_mixed(slot)) {
-@@ -4841,7 +4851,7 @@ private:
+@@ -4785,7 +4903,7 @@ private:
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
+                     // add prompt tokens for processing in the current batch
+-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_fill) {
+                         // get next token to process
+                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
+                         if (cur_tok == LLAMA_TOKEN_NULL) {
+@@ -4841,7 +4959,7 @@ private:
                          //  - 4 + n_ubatch
                          //  - 4
                          // ref: https://github.com/ggml-org/llama.cpp/pull/20288
@@ -2771,7 +3614,65 @@ index 7907794b1..8732d39d9 100644
                              static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
  
                              bool should_break = false;
-@@ -5349,7 +5359,13 @@ private:
+@@ -4990,6 +5108,57 @@ private:
+         return true;
+     }
+ 
++    // g0lden: a round of the target takes the time to read its weights for up to 16 rows, twice as many rows take 1.6x longer.
++    // So the chats that generate together share the rows of one round: each row goes to the draft token with the best chance to
++    // count. The chance of a token depends only on the tokens before it, so the output distribution of every chat stays exact.
++    // G0LDEN_DRAFT_ROWS sets the rows, 0 checks every draft in full
++    static int g0_draft_rows() {
++        static const int n = [] {
++            const char * e = getenv("G0LDEN_DRAFT_ROWS");
++            return e ? atoi(e) : 16;
++        }();
++        return n;
++    }
++
++    static void share_draft_rows(const std::vector<server_slot *> & generating, const std::vector<server_slot *> & drafting) {
++        struct cand { server_slot * slot; size_t n; float alive; };
++        std::vector<cand> cands;
++
++        int n_rows = g0_draft_rows() - (int) generating.size();
++        for (auto * slot : generating) {
++            const bool is_new = std::find(drafting.begin(), drafting.end(), slot) != drafting.end();
++            if (is_new && slot->spec_draft_acc.size() == slot->spec_draft.size()) {
++                cands.push_back({ slot, 0, 1.0f });
++            } else {
++                n_rows -= (int) slot->spec_draft.size();
++            }
++        }
++
++        for (; n_rows > 0; --n_rows) {
++            cand * best = nullptr;
++            float p_best = 0.0f;
++            for (auto & c : cands) {
++                const float p = c.n < c.slot->spec_draft.size() ? c.alive*c.slot->spec_draft_acc[c.n] : 0.0f;
++                if (p > p_best) {
++                    best   = &c;
++                    p_best = p;
++                }
++            }
++            if (!best) {
++                break;
++            }
++            best->n++;
++            best->alive = p_best;
++        }
++
++        for (auto & c : cands) {
++            c.slot->spec_draft.resize(c.n);
++            if (!c.slot->spec_draft_q.empty()) {
++                c.slot->spec_draft_q.resize(c.n);
++            }
++        }
++    }
++
+     // the KV cache is full: pause the request that the scheduler picks so that the others can go on
+     // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
+     // returns false when no request can be paused to make room
+@@ -5349,7 +5518,13 @@ private:
  
              // verify and try to accept the draft
              {
@@ -2786,7 +3687,7 @@ index 7907794b1..8732d39d9 100644
  
                  GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                  GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
-@@ -5376,11 +5392,6 @@ private:
+@@ -5376,11 +5551,6 @@ private:
  
                  const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
  
@@ -2798,3 +3699,149 @@ index 7907794b1..8732d39d9 100644
                  // check for partial draft acceptance
                  if (n_rollback > 0) {
                      if (use_ckpt_tgt) {
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 4c5b980d8..9f1672300 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -982,8 +982,71 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+         }
+     }
+ 
++    int     id_donor = -1;
++    int32_t n_donor  = 0;
++
++    if (shared_pool && task.id_slot == -1) {
++        int64_t best = INT64_MAX;
++        int32_t lcp  = 0;
++
++        // tokens of the prompt that can be had from the last checkpoint inside the common part
++        const auto get_n_ckpt = [](const server_prompt & prompt, int32_t n_same) {
++            int32_t res = 0;
++            for (const auto & ckpt : prompt.checkpoints) {
++                if (ckpt->n_tokens <= n_same) {
++                    res = std::max(res, (int32_t) ckpt->n_tokens);
++                }
++            }
++            return res;
++        };
++
++        // the longest start that any chat has, a running one too
++        for (const auto & slot : slots) {
++            if (slot.prompt->checkpoints.empty() || !are_lora_equal(slot.prompt->lora, lora)) {
++                continue;
++            }
++            const int32_t n = get_n_ckpt(*slot.prompt, (int32_t) slot.prompt->tokens.get_common_prefix(task.tokens));
++            if (n > n_donor) {
++                id_donor = slot.id;
++                n_donor  = n;
++            }
++        }
++
++        for (const auto * slot : get_free_slot_infos(slots, slots.size(), -1)) { // empty ones first, then the longest idle
++            const int32_t n_slot = slot->prompt->n_tokens();
++            const bool    other  = n_slot > 0 && lora_should_clear_cache(slot->prompt->lora, lora);
++            int32_t       n_same = other ? 0 : (int32_t) slot->prompt->tokens.get_common_prefix(task.tokens);
++
++            // the same chat goes on: what is past the common part (dropped reasoning) is not needed any more
++            const bool same_chat = slot->prompt->last_user_end > 0 && n_same + 4 >= slot->prompt->last_user_end;
++
++            // another chat can only be cut back to one of its checkpoints
++            if (!same_chat && n_same < n_slot) {
++                n_same = get_n_ckpt(*slot->prompt, n_same);
++            }
++
++            const int64_t cost = (int64_t) task.n_tokens() - std::max(n_same, n_donor) + (same_chat ? 0 : n_slot - n_same);
++            if (cost < best) {
++                best = cost;
++                ret  = slot;
++                lcp  = n_same;
++            }
++        }
++
++        if (ret != nullptr) {
++            SLT_INF(*ret, "selected slot of the shared pool: %d of %d prompt tokens kept, %d in the slot\n", lcp, task.n_tokens(), ret->prompt->n_tokens());
++
++            update_cache = lcp < ret->prompt->n_tokens()/2;
++
++            if (id_donor == ret->id || n_donor <= lcp + n_donor_min) {
++                id_donor = -1;
++                n_donor  = 0;
++            }
++        }
++    }
++
+     // find the slot that has at least n% prompt similarity
+-    if (slot_prompt_similarity != 0.0f) {
++    if (slot_prompt_similarity != 0.0f && !(shared_pool && task.id_slot == -1)) {
+         float f_sim_best = 0;
+ 
+         for (const auto & slot : slots) {
+@@ -1061,14 +1124,14 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+ 
+     // cache prompts only for the tasks that reuse them
+     if (prompt_cache == nullptr || task.is_stateless()) {
+-        return { ret->id, false };
++        return { ret->id, false, id_donor, n_donor };
+     }
+ 
+     // the checks above only tell if the outgoing state is worth saving
+     // the cache can still hold a better start for this task, so ask it
+     update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
+ 
+-    return { ret->id, update_cache };
++    return { ret->id, update_cache, id_donor, n_donor };
+ }
+ 
+ int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool exact) const {
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 3b905ac67..6d8ccd953 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -36,11 +36,15 @@ struct server_prompt {
+     int32_t n_system = -1;
+     int32_t last_user_pos = -1;
+ 
++    // g0lden: end of that message, what a later request of the same chat still starts with (its reasoning may be dropped)
++    int32_t last_user_end = -1;
++
+     void clear() {
+         tokens.clear();
+         checkpoints.clear();
+         n_system = -1;
+         last_user_pos = -1;
++        last_user_end = -1;
+     }
+ 
+     int n_tokens() const {
+@@ -54,6 +58,7 @@ struct server_prompt {
+             lora,
+             n_system,
+             last_user_pos,
++            last_user_end,
+         };
+     }
+ 
+@@ -247,6 +252,11 @@ struct server_slot_plan {
+ 
+     // save the slot state to the prompt cache, then load the best match for the task
+     bool update_cache = false;
++
++    // g0lden, shared_pool: the slot of another chat with the same start, up to its checkpoint at n_donor tokens; -1 if there is
++    // none. The cells of that start are shared, not read again
++    int     id_donor = -1;
++    int32_t n_donor  = 0;
+ };
+ 
+ // a busy slot that has, or will have, the start of the prompt of a new task
+@@ -261,6 +271,11 @@ struct server_slot_donor {
+ struct server_slot_sched {
+     float slot_prompt_similarity = 0.0f;
+ 
++    // g0lden: the slots are chats that share one pool. Chats of one client start with the same system prompt and tools, so the
++    // longest common prefix alone would let a new chat take the slot of a long one and drop its history. Instead a request goes
++    // where the fewest tokens have to be read again: its own new ones, plus what it would take from another chat
++    bool shared_pool = false;
++
+     // a donor must give at least this many tokens more than the slot of the task already has
+     int32_t n_donor_min = 256;
+ 

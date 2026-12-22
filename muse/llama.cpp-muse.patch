@@ -1,3 +1,212 @@
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd984..a90ad1e9e 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -8,6 +8,7 @@
+ #include "ggml.h"
+ 
+ #include <algorithm>
++#include <functional>
+ #include <cctype>
+ #include <climits>
+ #include <cmath>
+@@ -109,6 +110,29 @@ struct ring_buffer {
+     std::vector<T> data;
+ };
+ 
++// maxima of n_blocks blocks of 64 floats, with the widest vectors the CPU has
++#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__linux__)
++__attribute__((target_clones("avx512f", "avx2", "default")))
++#endif
++static void common_block_max_64(const float * x, int n_blocks, float * out) {
++    for (int b = 0; b < n_blocks; ++b, x += 64) {
++        float m[16];
++        for (int i = 0; i < 16; ++i) {
++            m[i] = x[i];
++        }
++        for (int j = 16; j < 64; j += 16) {
++            for (int i = 0; i < 16; ++i) {
++                m[i] = x[j + i] > m[i] ? x[j + i] : m[i];
++            }
++        }
++        float r = m[0];
++        for (int i = 1; i < 16; ++i) {
++            r = m[i] > r ? m[i] : r;
++        }
++        out[b] = r;
++    }
++}
++
+ struct common_sampler {
+     common_params_sampling params;
+ 
+@@ -131,7 +155,48 @@ struct common_sampler {
+         llama_sampler_reset(chain);
+     }
+ 
+-    void set_logits(struct llama_context * ctx, int idx) {
++    std::vector<float> block_max, block_top; // scratch of set_top_logits
++
++    // g0lden: when the first sampler that does anything is top-k, only the k best logits matter. The k-th best maximum over blocks
++    // of 64 is a floor for the k-th best logit, so everything below it can go (ties stay). The chain then sorts a few dozen entries
++    // instead of the whole vocabulary, with the same result. Returns false if too many logits tie: use the full array then
++    bool set_top_logits(const float * logits, int n_vocab, int k) {
++        const int n_blocks = n_vocab / 64;
++        if (k > n_blocks) {
++            return false;
++        }
++        block_max.resize(n_blocks);
++        common_block_max_64(logits, n_blocks, block_max.data());
++        block_top = block_max;
++        std::nth_element(block_top.begin(), block_top.begin() + (k - 1), block_top.end(), std::greater<float>());
++        const float  floor = block_top[k - 1];
++        const size_t cap   = 4096 + (size_t) k;
++
++        cur.clear();
++        const auto take = [&](int i0, int i1) {
++            for (int i = i0; i < i1; ++i) {
++                if (logits[i] >= floor) {
++                    cur.push_back(llama_token_data{i, logits[i], 0.0f});
++                }
++            }
++        };
++        for (int b = 0; b < n_blocks; ++b) {
++            if (block_max[b] >= floor) {
++                take(b * 64, b * 64 + 64);
++                if (cur.size() > cap) {
++                    return false;
++                }
++            }
++        }
++        take(n_blocks * 64, n_vocab);
++        if (cur.size() < (size_t) k) {
++            return false; // NaN
++        }
++        cur_p = { cur.data(), cur.size(), -1, false };
++        return true;
++    }
++
++    void set_logits(struct llama_context * ctx, int idx, int n_top = 0) {
+         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
+         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
+         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
+@@ -156,6 +221,9 @@ struct common_sampler {
+         } else {
+             const auto * logits = llama_get_logits_ith(ctx, idx);
+             GGML_ASSERT(logits != nullptr);
++            if (n_top > 0 && set_top_logits(logits, n_vocab, n_top)) {
++                return;
++            }
+             cur.resize(n_vocab);
+             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+@@ -170,8 +238,46 @@ struct common_sampler {
+     }
+ 
+     mutable int64_t t_total_us = 0;
++
++    int n_top = 0; // > 0: the chain starts with top-k = n_top, see set_top_logits
+ };
+ 
++
++// the k of the chain's top-k if no sampler before it can change a logit, else 0
++static int common_sampler_leading_top_k(const common_params_sampling & params) {
++    static const bool on = [] {
++        const char * e = getenv("G0LDEN_SAMPLER_SHORTLIST");
++        return !(e && e[0] == '0');
++    }();
++    if (!on || params.mirostat != 0) {
++        return 0;
++    }
++    for (const auto & t : params.samplers) {
++        switch (t) {
++            case COMMON_SAMPLER_TYPE_TOP_K:
++                return params.top_k > 0 && params.top_k <= 1024 ? params.top_k : 0;
++            case COMMON_SAMPLER_TYPE_PENALTIES:
++                if (params.penalty_last_n != 0 && (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
++                    return 0;
++                }
++                break;
++            case COMMON_SAMPLER_TYPE_DRY:
++                if (params.dry_multiplier != 0.0f) {
++                    return 0;
++                }
++                break;
++            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
++                if (params.top_n_sigma > 0.0f) {
++                    return 0;
++                }
++                break;
++            default:
++                return 0;
++        }
++    }
++    return 0;
++}
++
+ std::string common_params_sampling::print() const {
+     char result[1024];
+ 
+@@ -334,6 +440,8 @@ struct common_sampler * common_sampler_init(
+         }
+     }
+ 
++    int n_top = common_sampler_leading_top_k(params);
++
+     // logit bias: user biases + model suppress tokens (-INFINITY)
+     {
+         std::vector<llama_logit_bias> merged = params.logit_bias;
+@@ -347,6 +455,11 @@ struct common_sampler * common_sampler_init(
+         if (!merged.empty()) {
+             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
+         }
++
++        // banned tokens only take entries away, any other bias can lift a token into the top-k
++        for (const auto & b : merged) {
++            n_top = n_top > 0 && b.bias == -INFINITY ? n_top + 1 : 0;
++        }
+     }
+ 
+     if (params.mirostat == 0) {
+@@ -450,6 +563,7 @@ struct common_sampler * common_sampler_init(
+         // mix it, the chain and the draft are seeded from this one too
+         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+     };
++    result->n_top = n_top;
+ 
+     return result;
+ }
+@@ -524,7 +638,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
+ }
+ 
+ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+-    return new common_sampler {
++    auto * result = new common_sampler {
+         /* .params  = */ gsmpl->params,
+         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
+         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+@@ -534,6 +648,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+         /* .cur_p   = */ gsmpl->cur_p,
+         /* .rng     = */ gsmpl->rng,
+     };
++    result->n_top = gsmpl->n_top;
++    return result;
+ }
+ 
+ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+@@ -624,7 +740,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
+-    gsmpl->set_logits(ctx, idx);
++    // a forced end of the reasoning block and a grammar applied first can pick any token, they need every logit
++    const bool any_token = (rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING) ||
++                           (grammar_first && grammar_should_apply(gsmpl));
++
++    gsmpl->set_logits(ctx, idx, any_token ? 0 : gsmpl->n_top);
+ 
+     // Check if a backend sampler has already sampled a token in which case we
+     // return that token id directly.
 diff --git a/common/speculative.cpp b/common/speculative.cpp
 index 79ca8d56b..5bd87b0d8 100644
 --- a/common/speculative.cpp
@@ -541,10 +750,10 @@ index 000000000..87083a817
 +}
 diff --git a/ggml/src/ggml-cuda/g0-w4a8-kernels.cuh b/ggml/src/ggml-cuda/g0-w4a8-kernels.cuh
 new file mode 100644
-index 000000000..8b8287e28
+index 000000000..e391722e5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g0-w4a8-kernels.cuh
-@@ -0,0 +1,642 @@
+@@ -0,0 +1,679 @@
 +#pragma once
 +// g0lden W4A8 device code (RDNA3 iu8 WMMA), standalone (HIP runtime only) so benches can include it.
 +//
@@ -701,6 +910,43 @@ index 000000000..8b8287e28
 +        v[i].w = v[i].w * scale * wv[i].w + (ADD ? av[i].w : 0.f);
 +        reinterpret_cast<float4 *>(out + (int64_t) n * out_stride + k)[8 * i] = v[i];
 +    }
++    if (QUANT) g0_store_x8(v[0], v[1], x8g, xq + (int64_t) n * G + g, lane);
++}
++
++// DFlash2's causal convolution over a block of tokens, one block of K/256 waves per token:
++// out[n][k] = sum over taps t <= n % block of (coef[n][t][k / group] + base[t][k]) * x[n - t][k]
++// Same operations in the same order as the graph it replaces, without contraction, so the result is bit-exact.
++template <bool QUANT>
++static __global__ void g0_conv(const float * __restrict__ x, int64_t x_stride, const float * __restrict__ coef, int64_t coef_tap, int64_t coef_stride,
++                               const float * __restrict__ base, int64_t base_tap, int n_taps, int block, int group, int K, int ncols,
++                               float * __restrict__ out, int64_t out_stride, int8_t * __restrict__ x8, float2 * __restrict__ xq) {
++#pragma clang fp contract(off)
++    const int n = blockIdx.x, lane = threadIdx.x & 31, g = threadIdx.x >> 5, G = K / G0_QK;
++    const int k = g * G0_QK + g0_lane_k(lane);
++    int8_t * x8g = x8 + (int64_t) n * K + g * G0_QK;
++    if (n >= ncols) {
++        if (QUANT) {
++            *reinterpret_cast<uint2 *>(x8g + lane * 8) = make_uint2(0, 0);
++            if (lane == 0) xq[(int64_t) n * G + g] = make_float2(0.f, 0.f);
++        }
++        return;
++    }
++    const int taps = min(n_taps, n % block + 1);
++    float4 v[2];
++    for (int t = 0; t < taps; ++t) {
++        const float4 * px = reinterpret_cast<const float4 *>(x + (int64_t) (n - t) * x_stride + k);
++        const float4 * pb = reinterpret_cast<const float4 *>(base + t * base_tap + k);
++        const float  * pc = coef + (int64_t) n * coef_stride + t * coef_tap;
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const float  c = pc[(k + 32 * i) / group];
++            const float4 a = px[8 * i], b = pb[8 * i];
++            const float4 r = make_float4((c + b.x) * a.x, (c + b.y) * a.y, (c + b.z) * a.z, (c + b.w) * a.w);
++            v[i] = t == 0 ? r : make_float4(v[i].x + r.x, v[i].y + r.y, v[i].z + r.z, v[i].w + r.w);
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < 2; ++i) reinterpret_cast<float4 *>(out + (int64_t) n * out_stride + k)[8 * i] = v[i];
 +    if (QUANT) g0_store_x8(v[0], v[1], x8g, xq + (int64_t) n * G + g, lane);
 +}
 +
@@ -1189,10 +1435,10 @@ index 000000000..8b8287e28
 +}
 diff --git a/ggml/src/ggml-cuda/g0-w4a8.cu b/ggml/src/ggml-cuda/g0-w4a8.cu
 new file mode 100644
-index 000000000..bc548da71
+index 000000000..e37fc5d69
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g0-w4a8.cu
-@@ -0,0 +1,655 @@
+@@ -0,0 +1,781 @@
 +// g0lden: W4A8 products for uniform-scale Q4_K weights on RDNA3 (iu8 WMMA). See g0-w4a8-kernels.cuh.
 +
 +#include "g0-w4a8.cuh"
@@ -1514,6 +1760,131 @@ index 000000000..bc548da71
 +    return n_nodes;
 +}
 +
++// llama_model_dflash::build_dflash2_conv: repeat(coef) + base, then pad, multiply and add for each tap
++static int g0_fuse_conv(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
++    static const bool on = [] {
++        const char * e = getenv("G0LDEN_CONV");
++        return !(e && e[0] == '0');
++    }();
++    ggml_tensor * rep = cgraph->nodes[i];
++    const ggml_tensor * cv = rep->src[0];
++    if (!on || rep->type != GGML_TYPE_F32 || cv->type != GGML_TYPE_F32 || cv->ne[0] != 1 || rep->ne[0] % 4 != 0 || cv->ne[1] != rep->ne[1] ||
++        cv->ne[2] != rep->ne[2] || cv->ne[3] != rep->ne[3] || cv->nb[1] != sizeof(float) || cv->nb[2] % 4 != 0 || cv->nb[3] % 4 != 0) {
++        return 0;
++    }
++    const int64_t group = rep->ne[0], K = rep->ne[0] * rep->ne[1], n_kernel = rep->ne[2], N = rep->ne[3];
++    if (K % G0_QK != 0 || K > 32 * G0_QK) {
++        return 0;
++    }
++    int j = i;
++    auto next = [&]() -> ggml_tensor * {
++        for (++j; j < cgraph->n_nodes; ++j) {
++            if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++                return cgraph->nodes[j];
++            }
++        }
++        return nullptr;
++    };
++    // everything but the last sum must be read only by the next step
++    auto inner = [&](int at, int n_uses) {
++        return ggml_node_has_n_uses(cgraph, at, n_uses) && !(cgraph->nodes[at]->flags & GGML_TENSOR_FLAG_OUTPUT);
++    };
++    const ggml_tensor * w = next();
++    const int j_w = j;
++    if (!w || w->op != GGML_OP_ADD || w->src[0] != rep || !inner(i, 1) || !ggml_are_same_shape(w, rep) || !ggml_is_contiguous(w)) {
++        return 0;
++    }
++    const ggml_tensor * base = w->src[1];
++    if (base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base) || base->ne[0] != group || base->ne[1] != rep->ne[1] || base->ne[2] != n_kernel ||
++        base->ne[3] != 1 || ((uintptr_t) base->data) % 16 != 0) {
++        return 0;
++    }
++    const ggml_tensor * x = nullptr;
++    ggml_tensor * out = nullptr;
++    int64_t block = N, n_taps = 0, n_want = n_kernel;
++    int end = i;
++    for (int64_t tap = 0; tap < n_want; ++tap) {
++        ggml_tensor * m = next();
++        const ggml_tensor * pad = nullptr;
++        if (tap > 0) {
++            pad = m;
++            if (!pad || pad->op != GGML_OP_PAD || !inner(j, 1) || pad->ne[0] != K || pad->src[0]->data != x->data || pad->src[0]->nb[1] != x->nb[1]) {
++                return 0;
++            }
++            for (int q = 0; q < 9; ++q) {
++                if (ggml_get_op_params_i32(pad, q) != (q == 2 ? tap : 0)) {
++                    return 0;
++                }
++            }
++            if (tap == 1) {
++                block  = pad->ne[1];
++                n_want = std::min(n_kernel, block);
++            }
++            if (pad->ne[1] != block || pad->ne[1] * pad->ne[2] != N || pad->ne[3] != 1) {
++                return 0;
++            }
++            m = next();
++        }
++        if (!m || m->op != GGML_OP_MUL || !g0_rows_ok(m) || m->ne[0] != K || m->ne[1] != N) {
++            return 0;
++        }
++        const ggml_tensor * wt = m->src[0], * val = m->src[1];
++        if (wt->view_src != w || wt->view_offs != (size_t) tap * w->nb[2] || wt->nb[1] != w->nb[3] || !g0_rows_ok(val) || !ggml_are_same_shape(val, m)) {
++            return 0;
++        }
++        if (tap == 0) {
++            x = val;
++        } else if (val->data != pad->data || val->nb[1] != pad->nb[1]) {
++            return 0;
++        }
++        if (tap > 0) {
++            if (!inner(j, 1)) {
++                return 0;
++            }
++            ggml_tensor * sum = next();
++            if (!sum || sum->op != GGML_OP_ADD || sum->src[0] != out || sum->src[1] != m || !g0_rows_ok(sum)) {
++                return 0;
++            }
++            out = sum;
++        } else {
++            out = m;
++        }
++        n_taps = tap + 1;
++        end    = j;
++        if (n_taps < n_want && !inner(j, 1)) {
++            return 0;
++        }
++    }
++    if (n_taps < 2 || !inner(j_w, (int) n_taps)) {
++        return 0;  // a single tap does not show the block size
++    }
++    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
++        const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
++        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
++    };
++    if (overlap(out, x)) {
++        return 0;
++    }
++    // the coefficients are free after the repeat, so the allocator may have put the result over them
++    const float * coef = (const float *) cv->data;
++    ggml_cuda_pool_alloc<float> tmp(ctx.pool());
++    if (overlap(out, cv)) {
++        const size_t nb = ggml_nbytes(cv);
++        coef = tmp.alloc(nb / sizeof(float));
++        CUDA_CHECK(cudaMemcpyAsync(tmp.get(), cv->data, nb, cudaMemcpyDeviceToDevice, ctx.stream()));
++    }
++    const int n_pad = g0_n_pad((int) N);
++    int8_t * x8 = nullptr;
++    float2 * xq = nullptr;
++    bool     hit = false;
++    const bool quant = g0_feeds_product(cgraph, end, out) && g0_act_cache(ctx, out, n_pad, &x8, &xq, &hit);
++    auto * kernel = quant ? g0_conv<true> : g0_conv<false>;
++    kernel<<<quant ? n_pad : (int) N, (int) (K / G0_QK) * 32, 0, ctx.stream()>>>((const float *) x->data, x->nb[1] / 4, coef, cv->nb[2] / 4, cv->nb[3] / 4,
++        (const float *) base->data, base->nb[2] / 4, (int) n_taps, (int) block, (int) group, (int) K, (int) N, (float *) out->data, out->nb[1] / 4, x8, xq);
++    CUDA_CHECK(cudaGetLastError());
++    return end - i + 1;
++}
++
 +// swiglu(gate, up) or sigmoid(gate) * x that only an owned product reads: compute its activations directly
 +static int g0_fuse_gated(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
 +    ggml_tensor * node = cgraph->nodes[i], * out = node;
@@ -1707,6 +2078,7 @@ index 000000000..bc548da71
 +    }
 +    switch (cgraph->nodes[i]->op) {
 +        case GGML_OP_RMS_NORM: return g0_fuse_norm(ctx, cgraph, i);
++        case GGML_OP_REPEAT:   return g0_fuse_conv(ctx, cgraph, i);
 +        case GGML_OP_GLU:
 +        case GGML_OP_UNARY:    return g0_fuse_gated(ctx, cgraph, i);
 +        case GGML_OP_MUL_MAT: {
@@ -2260,7 +2632,7 @@ index 759ea5b16..72b469406 100644
      if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
          cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
 diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
-index c37e962b9..e9e775be8 100644
+index c37e962b9..0beff8c6a 100644
 --- a/src/models/dflash2.cpp
 +++ b/src/models/dflash2.cpp
 @@ -18,6 +18,13 @@ void llama_model_dflash::load_tensors_dflash2() {
@@ -2277,8 +2649,13 @@ index c37e962b9..e9e775be8 100644
      load_tensors_dflash2_conv();
  
      LLAMA_LOG_INFO("%s: DFlash2 conv kernel = %u, group = %u, selector rank = %u, top-k = %u\n", __func__,
-@@ -78,11 +85,8 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+@@ -76,13 +83,13 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
+         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
      }
++    // inputs first, so the nodes below stay together and the backend can run them as one kernel
++    ggml_build_forward_expand(g.gf, hidden);
++    ggml_build_forward_expand(g.gf, dynamic);
      ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
      ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
 -    ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
@@ -2291,7 +2668,7 @@ index c37e962b9..e9e775be8 100644
      coeff_all = ggml_repeat_4d(ctx0, coeff_all, group_size, n_groups, kernel_size, n_tokens);
  
      ggml_tensor * base_side = ggml_reshape_4d(ctx0,
-@@ -104,10 +108,9 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+@@ -104,10 +111,9 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
          }
          values = ggml_reshape_2d(ctx0, values, hidden_size, n_tokens);
  
@@ -2305,7 +2682,7 @@ index c37e962b9..e9e775be8 100644
  
          ggml_tensor * term = ggml_mul(ctx0, weight, values);
          result = result ? ggml_add(ctx0, result, term) : term;
-@@ -170,13 +173,13 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+@@ -170,13 +176,13 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
                  rank, n_pred, n_pos, n_blocks);
  
          ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);
@@ -2321,7 +2698,7 @@ index c37e962b9..e9e775be8 100644
          if (hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f) {
              const float cap = hparams.f_final_logit_softcapping;
              score = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, score, 1.0f / cap)), cap);
-@@ -225,4 +228,9 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
+@@ -225,4 +231,9 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
      build_logits(cur);
  
      build_dflash2_selector(*this, model, inp_tokens);
@@ -2365,7 +2742,7 @@ index 88311adb0..bb1b7144e 100644
  
              gate = ggml_sigmoid(ctx0, gate);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7907794b1..3e7311365 100644
+index 7907794b1..8732d39d9 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -4726,6 +4726,16 @@ private:
@@ -2394,3 +2771,30 @@ index 7907794b1..3e7311365 100644
                              static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
  
                              bool should_break = false;
+@@ -5349,7 +5359,13 @@ private:
+ 
+             // verify and try to accept the draft
+             {
+-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
++                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
++                const bool use_ckpt_tgt =
++                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
++
++                // the clone copies the whole candidate array, only the checkpoint path below reads it
++                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
+ 
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+@@ -5376,11 +5392,6 @@ private:
+ 
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+ 
+-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+-                const bool use_ckpt_tgt =
+-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+-
+                 // check for partial draft acceptance
+                 if (n_rollback > 0) {
+                     if (use_ckpt_tgt) {

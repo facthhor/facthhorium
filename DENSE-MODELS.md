@@ -352,6 +352,14 @@ distribution changes. Keep few widths: every change of width rebuilds the graph 
 An agent's tool result is often 100 tokens. The server split it to take a second checkpoint 4 tokens before its end: an extra pass and an extra
 state copy per turn. One checkpoint at the start of the turn is enough: 563 to 422 ms at 50K.
 
+### 8.9 Small steps between the passes
+
+- DFlash2's convolution was 6 small launches per call, 4 calls per layer. One kernel does it with the same operations in the same order
+  and contraction off, so the bits match: 0.8 ms per round. The timer promised 1.5; part of that was the timer itself.
+- When top-k is the first sampler that acts, the k-th best maximum over blocks of 64 logits bounds the k-th best logit. A vectorized scan
+  for those maxima and a sort of what is left take 0.04 ms per token instead of 0.11, with the same result. Together with not cloning the
+  sampler every round: about 0.6 ms.
+
 ## 9. Prefill
 
 Prefill is limited by compute, so it follows the clock, and the clock follows the power limit.
@@ -382,6 +390,11 @@ ahead of time. A saved 10,026-token slot re-read 5 tokens after a restore.
   machine was swapping. llama.cpp's defaults allow an 8 GiB prompt cache and 32 context checkpoints of about 100 MB each. The
   launcher sets 1 GiB and 4.
 - **Heat hides everything.** See section 12.
+
+**The busy core.** ROCr 7.2's event thread (`AsyncEventsLoop`) removes duplicate events with `std::unique` but does not move their ages
+along, so the next wait sees an old age and returns at once: one core at 95% during generation. `muse/hsa-wait-fix.c` wraps that ioctl and
+puts the right age back. CPU use drops from 107% to 13%, a round gets about 1 ms longer because the CPU is asleep when a pass ends. A free
+core was preferred here; `G0LDEN_HSA_WAIT_FIX=0` gives the millisecond back.
 
 ## 11. Checking quality
 
@@ -441,8 +454,9 @@ long prompt, and a slot saved, erased and restored.
 | hand-scheduled attention loops | 11% faster in a short burst, the same at a steady 45 W |
 | the int4 matrix instruction for int8 activations | needs two passes, same energy |
 | skipping values with a negligible softmax weight | none are exactly zero at 100K, and thresholds lose real mass |
-| sampling from a CPU shortlist of the logits | 0.11 against 0.11 ms per token: the full scan was already cheap |
-| preload library for ROCr's busy event thread (`std::unique` compacts the events but not their ages, so the wait returns at once) | frees one CPU core during generation, no speed; not shipped |
+| sampling from a CPU shortlist with a plain scan | 0.11 against 0.11 ms per token; with vector instructions it is 0.04, see 8.9 |
+| waking ROCr's event thread more often, polling 0.2 to 4 ms after each event, or 1 ms main-thread waits | does not win back the 1 ms that a sleeping event thread costs (section 10) |
+| an unrelated busy loop on another core | 79 to 99 ms per round: it takes the GPU's power |
 
 ## 14. Open ideas
 
@@ -450,8 +464,6 @@ Gains are *estimates* for Glimmer's round of about 82 ms.
 
 | idea | gain | risk |
 | --- | --- | --- |
-| one kernel for the drafter's convolution (repeat, add, pad, multiply, add) | 1.5 ms | none, same math |
-| sampling on the GPU, or over a shortlist | 1 ms | low |
 | shortlist the target's own LM head | 2.3 ms | changes the output if a token is missed; needs a bound or a full-head fallback, and KLD |
 | skip the drafter's first position in the head (its token is known) | small | none |
 | batch kernel closer to the peak (52% today) | prefill | none |
@@ -536,6 +548,9 @@ All kernels live in `muse/llama.cpp-muse.patch`. Set a switch to compare with an
 | `G0LDEN_FA_MAX=n` | largest batch the g0 attention takes (2048) |
 | `G0LDEN_KV_SWA=same` | window layers use the global KV type |
 | `G0LDEN_WAIT=spin\|yield\|block\|auto` | how the host waits for the GPU |
+| `G0LDEN_CONV=0` | drafter convolution as separate operations |
+| `G0LDEN_SAMPLER_SHORTLIST=0` | sampling scans every logit |
+| `G0LDEN_HSA_WAIT_FIX=0` | launcher: do not load the ROCr fix |
 | `G0LDEN_DRAFT_STOP=0` | always check the full draft (0.3: the expected gain below which a draft stops, at 100K) |
 | `G0LDEN_SHORT_TURN=0` | two checkpoints on every turn |
 | `G0LDEN_MUSE_DRAFT_SAMPLING=greedy` | launcher: greedy drafts |

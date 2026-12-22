@@ -41,5 +41,8 @@ podman run --rm --security-opt label=disable -v "$SRC":/src -w /src "$BUILD_IMAG
   cmake --build build-hip --parallel $JOBS --target llama-server"
 
 mkdir -p "$ENGINE/bin"
+# frees the CPU core ROCr 7.2 keeps busy during generation; serve-muse.sh preloads it
+podman run --rm --security-opt label=disable -v "$HERE":/s:ro -v "$ENGINE/bin":/o "$BUILD_IMAGE" \
+  cc -O2 -Wall -shared -fPIC -o /o/libg0-hsawait.so /s/hsa-wait-fix.c
 cp -a "$SRC"/build-hip/bin/llama-server "$SRC"/build-hip/bin/*.so* "$ENGINE/bin/"
 echo "muse: installed into $ENGINE/bin"

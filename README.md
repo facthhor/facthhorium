@@ -2,7 +2,7 @@
 
 g0lden (named Facthhorium until v0.6.2) runs Inkling 2 Mini on AMD GPUs with Loom, Qwen4-35B-A3B with a patched Super ROC, and Muse Glimmer 1.5 30B with a patched llama.cpp. It was tested on the Radeon 8060S (gfx1151).
 
-v0.9.0 (unreleased): Muse Glimmer 1.5 is faster in long agent sessions. With 50K to 100K tokens of context a decode round takes 5 to 12% less time and a short tool result is read in about 25% less; short contexts are unchanged. See [verification/v0.9.0.md](verification/v0.9.0.md).
+v0.9.0 (unreleased): Muse Glimmer 1.5 is faster in long agent sessions. With 50K to 100K tokens of context a decode round takes 5 to 12% less time and a short tool result is read in about 25% less. The engine no longer keeps a CPU core busy while it generates (107% to 13% of a core). See [verification/v0.9.0.md](verification/v0.9.0.md).
 
 v0.8.0 (unreleased): faster Muse Glimmer 1.5. At 45 W and temperature 1.0, eight prompts average 58.9 tok/s (v0.7.1: 49.6); with 30K tokens of context, decode goes from about 30 to 34 tok/s and prefill from about 350 to 390 tok/s. See [verification/v0.8.0.md](verification/v0.8.0.md). [DENSE-MODELS.md](DENSE-MODELS.md) collects every optimization, what it gained, what failed, and how to port them to the next dense model.
 

@@ -33,12 +33,19 @@ log="$logs/muse-glimmer-15.log"
 [[ -f $log ]] && mv -f "$log" "$log.prev"
 printf '\n===== %s  start: -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -c %s =====\n===== engine=g0lden-muse@w4a8 drafter=dflash2 · note: Muse Glimmer 1.5 on llama.cpp-muse, KV %s global / f16 SWA, draft %s %s, vision on =====\n' \
   "$(date --iso-8601=seconds)" "$ctx" "$kv" "$draft" "$draft_sampling" >>"$logs/llama-server.log"
+# ROCr 7.2 keeps a CPU core busy during generation; this library stops that (muse/hsa-wait-fix.c). G0LDEN_HSA_WAIT_FIX=0 = off
+preload=()
+if [ "${G0LDEN_HSA_WAIT_FIX:-1}" != 0 ] && [ -e "$engine/bin/libg0-hsawait.so" ]; then
+  preload=(-e LD_PRELOAD=/opt/g0lden/engine/bin/libg0-hsawait.so)
+fi
+
 trap '"$podman" stop --time 10 "$name" >/dev/null 2>&1' TERM INT HUP
 "$podman" run --rm --name "$name" --network host --device /dev/kfd --device /dev/dri --group-add keep-groups \
   --security-opt label=disable \
   -v "$engine:/opt/g0lden/engine:ro" -v "$models:/models:ro" -v "$slots:$slots:rw" -v "$logs:$logs:rw" \
   -e LD_LIBRARY_PATH=/opt/g0lden/engine/bin -e "G0LDEN_W4A8=${G0LDEN_W4A8:-1}" -e "G0LDEN_FA=${G0LDEN_FA:-1}" \
   -e "G0LDEN_DRAFT_STOP=${G0LDEN_DRAFT_STOP:-0.3}" -e "G0LDEN_SHORT_TURN=${G0LDEN_SHORT_TURN:-1}" \
+  -e "G0LDEN_CONV=${G0LDEN_CONV:-1}" -e "G0LDEN_SAMPLER_SHORTLIST=${G0LDEN_SAMPLER_SHORTLIST:-1}" "${preload[@]}" \
   "$image" /opt/g0lden/engine/bin/llama-server \
   --host 127.0.0.1 --port "$port" \
   -m /models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \

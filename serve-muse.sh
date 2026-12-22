@@ -38,6 +38,7 @@ trap '"$podman" stop --time 10 "$name" >/dev/null 2>&1' TERM INT HUP
   --security-opt label=disable \
   -v "$engine:/opt/g0lden/engine:ro" -v "$models:/models:ro" -v "$slots:$slots:rw" -v "$logs:$logs:rw" \
   -e LD_LIBRARY_PATH=/opt/g0lden/engine/bin -e "G0LDEN_W4A8=${G0LDEN_W4A8:-1}" -e "G0LDEN_FA=${G0LDEN_FA:-1}" \
+  -e "G0LDEN_DRAFT_STOP=${G0LDEN_DRAFT_STOP:-0.3}" -e "G0LDEN_SHORT_TURN=${G0LDEN_SHORT_TURN:-1}" \
   "$image" /opt/g0lden/engine/bin/llama-server \
   --host 127.0.0.1 --port "$port" \
   -m /models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \

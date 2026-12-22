@@ -336,6 +336,22 @@ the smaller the drafter, the more it helps.
 Others use blocks of 24 on machines with more power. Here a 32-token pass costs 1.6 to 1.8 times a 16-token pass, and
 the later positions are rarely accepted. For the same reason a tree of 32 nodes does not pay off.
 
+### 8.7 Stop a hopeless draft early, but only at a long context
+
+A verify pass has two costs. Reading the weights is the same for 1 or 16 tokens; attention over the context is paid per token. Measured
+on Glimmer, 16 against 8 checked tokens: 1.2 ms more at a short context, 8 ms at 50K, 10 ms at 100K. So a narrower pass is
+worthless in a short chat and pays in a long session.
+
+The rule: map the drafter's top probability to a measured chance of acceptance, multiply along the draft, and stop at 7 or 11 tokens when the
+next 4 would add fewer than 0.3 accepted tokens (less below 100K, off below 16K). It cost 0.1% of the tokens per round and saved 5 to
+12% of the time at 50K to 100K. The decision may use only tokens already drafted, never the one about to be drawn, or the output
+distribution changes. Keep few widths: every change of width rebuilds the graph (2 to 3 ms).
+
+### 8.8 Short turns
+
+An agent's tool result is often 100 tokens. The server split it to take a second checkpoint 4 tokens before its end: an extra pass and an extra
+state copy per turn. One checkpoint at the start of the turn is enough: 563 to 422 ms at 50K.
+
 ## 9. Prefill
 
 Prefill is limited by compute, so it follows the clock, and the clock follows the power limit.
@@ -391,6 +407,7 @@ long prompt, and a slot saved, erased and restored.
 
 ## 12. Measuring without fooling yourself
 
+- **Switch modes inside one server when you can.** Separate runs gave 1.6 ms per checked token; alternating requests in one server gave 0.9.
 - **Pin the power mode and check it after each run.** After a hot run the regulator cut the limit to 28 to 37 W for a while: the same
   build went from 70 to 97 ms.
 - **Alternate A and B** (A B B A). Never measure all of A and then all of B. A single pair in one session showed the faster build as
@@ -420,6 +437,12 @@ long prompt, and a slot saved, erased and restored.
 | `HSA_ENABLE_MWAITX`, spin or yield waits | no change |
 | larger prompt micro-batches | +3% speed for 1.9 GB |
 | lower-bit weights | not tried: rejected for quality |
+| hand-scheduled assembly, wider blocks and cached loads in the prompt GEMM | no gain: at 45 W it is limited by energy (about 25 TOPS), not by scheduling |
+| hand-scheduled attention loops | 11% faster in a short burst, the same at a steady 45 W |
+| the int4 matrix instruction for int8 activations | needs two passes, same energy |
+| skipping values with a negligible softmax weight | none are exactly zero at 100K, and thresholds lose real mass |
+| sampling from a CPU shortlist of the logits | 0.11 against 0.11 ms per token: the full scan was already cheap |
+| preload library for ROCr's busy event thread (`std::unique` compacts the events but not their ages, so the wait returns at once) | frees one CPU core during generation, no speed; not shipped |
 
 ## 14. Open ideas
 
@@ -513,6 +536,8 @@ All kernels live in `muse/llama.cpp-muse.patch`. Set a switch to compare with an
 | `G0LDEN_FA_MAX=n` | largest batch the g0 attention takes (2048) |
 | `G0LDEN_KV_SWA=same` | window layers use the global KV type |
 | `G0LDEN_WAIT=spin\|yield\|block\|auto` | how the host waits for the GPU |
+| `G0LDEN_DRAFT_STOP=0` | always check the full draft (0.3: the expected gain below which a draft stops, at 100K) |
+| `G0LDEN_SHORT_TURN=0` | two checkpoints on every turn |
 | `G0LDEN_MUSE_DRAFT_SAMPLING=greedy` | launcher: greedy drafts |
 | `G0LDEN_MUSE_DRAFTER=file` | launcher: another drafter file |
 | `G0_OPPROF=1` | time per operation at exit, with `GGML_CUDA_DISABLE_GRAPHS=1` |
@@ -527,4 +552,4 @@ All kernels live in `muse/llama.cpp-muse.patch`. Set a switch to compare with an
 | `common/speculative.cpp` | draft sampling |
 | `src/llama-kv-cache-iswa.cpp` | separate KV types for global and window layers |
 
-Measurements: [v0.8.0](verification/v0.8.0.md). Changes to upstream code: [MODIFICATIONS.md](MODIFICATIONS.md).
+Measurements: [v0.8.0](verification/v0.8.0.md), [v0.9.0](verification/v0.9.0.md). Changes to upstream code: [MODIFICATIONS.md](MODIFICATIONS.md).

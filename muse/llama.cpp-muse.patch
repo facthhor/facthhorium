@@ -1,8 +1,27 @@
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 79ca8d56b..02a22df9b 100644
+index 79ca8d56b..5bd87b0d8 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -1775,7 +1775,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1684,6 +1684,18 @@ public:
+     }
+ };
+ 
++// chance that the target accepts a DFlash2 token, from the drafter's top probability (measured on Muse Glimmer 1.5)
++static float dflash2_acceptance(float p_top) {
++    static const float x[] = { 0.0f, 0.25f, 0.35f, 0.45f, 0.65f, 0.80f, 0.90f, 0.97f, 0.995f, 1.0f };
++    static const float y[] = { 0.2f, 0.27f, 0.35f, 0.43f, 0.49f, 0.55f, 0.62f, 0.72f, 0.93f,  0.995f };
++    for (int i = 1; i < 10; ++i) {
++        if (p_top <= x[i]) {
++            return y[i - 1] + (y[i] - y[i - 1]) * (p_top - x[i - 1]) / (x[i] - x[i - 1]);
++        }
++    }
++    return y[9];
++}
++
+ // DFlash2: walks the lattice of the selector over the top-k candidates of the block
+ struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
+     int32_t selector_top_k = 0;
+@@ -1775,7 +1787,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
              const bool sample = params.probabilistic && dp.result_q;
  
              // greedy keeps temperature 1, sampling uses the target's
@@ -14,7 +33,54 @@ index 79ca8d56b..02a22df9b 100644
  
              if (sample && dflash2_seed[seq_id] != dp.seed) {
                  dflash2_seed[seq_id] = dp.seed;
-@@ -1817,6 +1820,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1783,9 +1798,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+             }
+ 
++            // g0lden: at a short context a round costs the time to read the weights, whatever its width. At a long one every checked
++            // token adds attention over the whole context (about 1 ms at 50K+), and late ones rarely count when the drafter is unsure.
++            // Stop at 7 or 11 tokens when the next 4 are expected to add fewer than stop_min accepted ones.
++            // G0LDEN_DRAFT_STOP sets stop_min at 100K tokens, 0 always checks the whole block
++            static const float stop_100k = [] {
++                const char * e = getenv("G0LDEN_DRAFT_STOP");
++                return e ? (float) atof(e) : 0.3f;
++            }();
++            const float stop_min = dp.pos0 < 16384 ? 0.0f : stop_100k * std::min(1.0f, 0.3f + 0.7f * (float) dp.pos0 / 100000.0f);
++
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
+ 
++            float alive = 1.0f; // estimated chance that the whole draft so far is accepted
++
+             int32_t predecessor = 0;
+             for (int32_t i = 1; i < n_block_tokens; ++i) {
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+@@ -1794,7 +1821,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+                 predecessor = (int32_t) std::distance(scores,
+                         std::max_element(scores, scores + top_k));
+-                if (params.p_min > 0.0f || sample) {
++                if (params.p_min > 0.0f || sample || stop_min > 0.0f) {
+                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+                     probs.resize(top_k);
+                     float sum = 0.0f;
+@@ -1805,6 +1832,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                     if (1.0f / sum < params.p_min) {
+                         break;
+                     }
++                    if (stop_min > 0.0f) {
++                        // all of this depends only on the tokens drafted so far, never on the one about to be drawn,
++                        // so the verifier's output distribution stays exact
++                        const float acc = dflash2_acceptance(1.0f / sum);
++                        if (i >= 8 && i % 4 == 0 && i + 3 < n_block_tokens && alive * acc * 3.44f < stop_min) {
++                            break;
++                        }
++                        alive *= acc;
++                    }
+                     for (int32_t k = 0; k < top_k; ++k) {
+                         probs[k] /= sum;
+                     }
+@@ -1817,6 +1853,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                      }
                      std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
  
@@ -36,7 +102,7 @@ index 79ca8d56b..02a22df9b 100644
                      // a round-off overshoot keeps the argmax, which has q > 0
                      double u = std::uniform_real_distribution<double>(0.0, 1.0)(dflash2_rng[seq_id]);
                      for (const int32_t k : sorted_idx) {
-@@ -1830,7 +1848,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1830,7 +1881,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                      auto & q = dp.result_q->emplace_back();
                      q.reserve(top_k);
                      for (int32_t k = 0; k < top_k; ++k) {
@@ -114,10 +180,10 @@ index 24d8518ec..6094482ed 100644
          return false;
 diff --git a/ggml/src/ggml-cuda/g0-fattn-kernels.cuh b/ggml/src/ggml-cuda/g0-fattn-kernels.cuh
 new file mode 100644
-index 000000000..72c446e98
+index 000000000..87083a817
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g0-fattn-kernels.cuh
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,355 @@
 +#pragma once
 +// g0lden flash attention with GQA 16 and head size 128 (Muse Glimmer), RDNA3 f16 WMMA.
 +// Block = one KV head x one KV slice x 16 query tokens; wave w = one token with its 16 q heads as WMMA rows, so K/V are read once
@@ -151,12 +217,12 @@ index 000000000..72c446e98
 +        const char * blk = row + (part >> 2) * 20;
 +        const int off = 4 + (part & 1) * 8;
 +        return g0_fu4{*reinterpret_cast<const uint32_t *>(blk), *reinterpret_cast<const uint32_t *>(blk + off),
-+                      *reinterpret_cast<const uint32_t *>(blk + off + 4), (uint32_t) ((part & 2) * 2)};
++                      *reinterpret_cast<const uint32_t *>(blk + off + 4), 0u};
 +    }
 +}
 +
 +template <int T>
-+static __device__ __forceinline__ void g0_kv_f16(const g0_fu4 & raw, _Float16 * out) {
++static __device__ __forceinline__ void g0_kv_f16(const g0_fu4 & raw, int part, _Float16 * out) {
 +    if constexpr (T == G0_KV_F16) {
 +        const _Float16 * h = reinterpret_cast<const _Float16 *>(&raw);
 +#pragma unroll
@@ -167,14 +233,144 @@ index 000000000..72c446e98
 +        const float m = (float) __builtin_bit_cast(_Float16, (uint16_t) (dm >> 16));
 +#pragma unroll
 +        for (int e = 0; e < 8; ++e) {
-+            const uint32_t w = e < 4 ? raw.y : raw.z;
-+            out[e] = (_Float16) (d * (float) ((w >> (8 * (e & 3) + raw.w)) & 0xF) + m);
++            const uint32_t w = (e < 4 ? raw.y : raw.z) >> ((part & 2) * 2);
++            out[e] = (_Float16) (d * (float) ((w >> (8 * (e & 3))) & 0xF) + m);
 +        }
 +    }
 +}
 +
++#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
++// The two product loops, scheduled by hand: three rotating operand buffers (v168-v191) keep the LDS loads two products ahead.
++// The compiler loads one operand, waits for it, multiplies, and so pays the LDS latency on every product.
++// generated offsets: Ks rows are 272 bytes, Vt rows 80 bytes; p = LDS address of row r of the first tile
++static __device__ __forceinline__ uint32_t g0_lds(const void * p) {
++    return (uint32_t) (uintptr_t) (const __attribute__((address_space(3))) char *) p;
++}
++static __device__ __forceinline__ void g0_fa_scores(uint32_t p, const g0_h16 * q, g0_ff8 & s0, g0_ff8 & s1) {
++    uint32_t x;
++    __asm__ volatile(
++            "s_waitcnt lgkmcnt(0)\n"
++            "s_mov_b32 %[x], exec_lo\n"
++            "s_mov_b32 exec_lo, 0xaaaa5555\n"
++            "ds_load_b128 v[0:3], %[p] offset:0\n"
++            "ds_load_b128 v[4:7], %[p] offset:16\n"
++            "ds_load_b128 v[8:11], %[p] offset:4352\n"
++            "ds_load_b128 v[12:15], %[p] offset:4368\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s0], v[0:7], %[q0], %[s0]\n"
++            "ds_load_b128 v[0:3], %[p] offset:32\n"
++            "ds_load_b128 v[4:7], %[p] offset:48\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s1], v[8:15], %[q0], %[s1]\n"
++            "ds_load_b128 v[8:11], %[p] offset:4384\n"
++            "ds_load_b128 v[12:15], %[p] offset:4400\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s0], v[0:7], %[q1], %[s0]\n"
++            "ds_load_b128 v[0:3], %[p] offset:64\n"
++            "ds_load_b128 v[4:7], %[p] offset:80\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s1], v[8:15], %[q1], %[s1]\n"
++            "ds_load_b128 v[8:11], %[p] offset:4416\n"
++            "ds_load_b128 v[12:15], %[p] offset:4432\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s0], v[0:7], %[q2], %[s0]\n"
++            "ds_load_b128 v[0:3], %[p] offset:96\n"
++            "ds_load_b128 v[4:7], %[p] offset:112\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s1], v[8:15], %[q2], %[s1]\n"
++            "ds_load_b128 v[8:11], %[p] offset:4448\n"
++            "ds_load_b128 v[12:15], %[p] offset:4464\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s0], v[0:7], %[q3], %[s0]\n"
++            "ds_load_b128 v[0:3], %[p] offset:128\n"
++            "ds_load_b128 v[4:7], %[p] offset:144\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s1], v[8:15], %[q3], %[s1]\n"
++            "ds_load_b128 v[8:11], %[p] offset:4480\n"
++            "ds_load_b128 v[12:15], %[p] offset:4496\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s0], v[0:7], %[q4], %[s0]\n"
++            "ds_load_b128 v[0:3], %[p] offset:160\n"
++            "ds_load_b128 v[4:7], %[p] offset:176\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s1], v[8:15], %[q4], %[s1]\n"
++            "ds_load_b128 v[8:11], %[p] offset:4512\n"
++            "ds_load_b128 v[12:15], %[p] offset:4528\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s0], v[0:7], %[q5], %[s0]\n"
++            "ds_load_b128 v[0:3], %[p] offset:192\n"
++            "ds_load_b128 v[4:7], %[p] offset:208\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s1], v[8:15], %[q5], %[s1]\n"
++            "ds_load_b128 v[8:11], %[p] offset:4544\n"
++            "ds_load_b128 v[12:15], %[p] offset:4560\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s0], v[0:7], %[q6], %[s0]\n"
++            "ds_load_b128 v[0:3], %[p] offset:224\n"
++            "ds_load_b128 v[4:7], %[p] offset:240\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s1], v[8:15], %[q6], %[s1]\n"
++            "ds_load_b128 v[8:11], %[p] offset:4576\n"
++            "ds_load_b128 v[12:15], %[p] offset:4592\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[s0], v[0:7], %[q7], %[s0]\n"
++            "s_waitcnt lgkmcnt(0)\n"
++            "v_wmma_f32_16x16x16_f16 %[s1], v[8:15], %[q7], %[s1]\n"
++            "s_mov_b32 exec_lo, %[x]\n"
++            : [x] "=&s"(x), [s0] "+v"(s0), [s1] "+v"(s1)
++            : [p] "v"(p), [q0] "v"(q[0]), [q1] "v"(q[1]), [q2] "v"(q[2]), [q3] "v"(q[3]), [q4] "v"(q[4]), [q5] "v"(q[5]), [q6] "v"(q[6]), [q7] "v"(q[7])
++            : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15");
++}
++static __device__ __forceinline__ void g0_fa_values(uint32_t p, const g0_h16 & pb, g0_ff8 * o) {
++    uint32_t x;
++    __asm__ volatile(
++            "s_waitcnt lgkmcnt(0)\n"
++            "s_mov_b32 %[x], exec_lo\n"
++            "s_mov_b32 exec_lo, 0xaaaa5555\n"
++            "ds_load_b128 v[0:3], %[p] offset:0\n"
++            "ds_load_b128 v[4:7], %[p] offset:16\n"
++            "ds_load_b128 v[8:11], %[p] offset:1280\n"
++            "ds_load_b128 v[12:15], %[p] offset:1296\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[o0], v[0:7], %[pb], %[o0]\n"
++            "ds_load_b128 v[0:3], %[p] offset:2560\n"
++            "ds_load_b128 v[4:7], %[p] offset:2576\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[o1], v[8:15], %[pb], %[o1]\n"
++            "ds_load_b128 v[8:11], %[p] offset:3840\n"
++            "ds_load_b128 v[12:15], %[p] offset:3856\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[o2], v[0:7], %[pb], %[o2]\n"
++            "ds_load_b128 v[0:3], %[p] offset:5120\n"
++            "ds_load_b128 v[4:7], %[p] offset:5136\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[o3], v[8:15], %[pb], %[o3]\n"
++            "ds_load_b128 v[8:11], %[p] offset:6400\n"
++            "ds_load_b128 v[12:15], %[p] offset:6416\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[o4], v[0:7], %[pb], %[o4]\n"
++            "ds_load_b128 v[0:3], %[p] offset:7680\n"
++            "ds_load_b128 v[4:7], %[p] offset:7696\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[o5], v[8:15], %[pb], %[o5]\n"
++            "ds_load_b128 v[8:11], %[p] offset:8960\n"
++            "ds_load_b128 v[12:15], %[p] offset:8976\n"
++            "s_waitcnt lgkmcnt(2)\n"
++            "v_wmma_f32_16x16x16_f16 %[o6], v[0:7], %[pb], %[o6]\n"
++            "s_waitcnt lgkmcnt(0)\n"
++            "v_wmma_f32_16x16x16_f16 %[o7], v[8:15], %[pb], %[o7]\n"
++            "s_mov_b32 exec_lo, %[x]\n"
++            : [x] "=&s"(x), [o0] "+v"(o[0]), [o1] "+v"(o[1]), [o2] "+v"(o[2]), [o3] "+v"(o[3]), [o4] "+v"(o[4]), [o5] "+v"(o[5]), [o6] "+v"(o[6]), [o7] "+v"(o[7])
++            : [p] "v"(p), [pb] "v"(pb)
++            : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15");
++}
++#endif
++
++#ifndef G0_FA_VGPR
++#define G0_FA_VGPR 192
++#endif
 +template <int KT, int VT>
-+static __global__ __launch_bounds__(512) void g0_fattn_gqa16(
++static __global__ __launch_bounds__(512) __attribute__((amdgpu_num_vgpr(G0_FA_VGPR))) void g0_fattn_gqa16(
 +        const _Float16 * __restrict__ QH,
 +        const char * __restrict__ K, int64_t k_s1, int64_t k_s2,
 +        const char * __restrict__ V, int64_t v_s1, int64_t v_s2,
@@ -227,8 +423,8 @@ index 000000000..72c446e98
 +        for (int i = 0; i < NL; ++i) {
 +            const int idx = tid + i * 512, lkey = idx & (G0_FA_CH - 1), lpart = idx / G0_FA_CH;
 +            _Float16 kh[8], vh[8];
-+            g0_kv_f16<KT>(kv[i], kh);
-+            g0_kv_f16<VT>(vv[i], vh);
++            g0_kv_f16<KT>(kv[i], lpart, kh);
++            g0_kv_f16<VT>(vv[i], lpart, vh);
 +            *reinterpret_cast<g0_fu4 *>(&Ks[buf][lkey][lpart * 8]) = *reinterpret_cast<const g0_fu4 *>(kh);
 +#pragma unroll
 +            for (int e = 0; e < 8; ++e) Vt[buf][lpart * 8 + e][lkey] = vh[e];
@@ -255,27 +451,15 @@ index 000000000..72c446e98
 +        if (__any(mk_max != -INFINITY)) {
 +            g0_ff8 s[G0_FA_CH / 16];
 +            float mc = -INFINITY;
-+            // independent accumulators (key tile x even/odd dim step) keep several WMMAs in flight
-+            g0_ff8 acc[G0_FA_CH / 16][2];
-+#pragma unroll
-+            for (int kt = 0; kt < G0_FA_CH / 16; ++kt) {
-+                acc[kt][0] = g0_ff8{0, 0, 0, 0, 0, 0, 0, 0};
-+                acc[kt][1] = g0_ff8{0, 0, 0, 0, 0, 0, 0, 0};
-+            }
-+#pragma unroll
-+            for (int ds = 0; ds < 8; ++ds) {
-+#pragma unroll
-+                for (int kt = 0; kt < G0_FA_CH / 16; ++kt) {
-+                    const g0_h16 a = *reinterpret_cast<const g0_h16 *>(&Ks[buf][kt * 16 + r][ds * 16]);
-+                    acc[kt][ds & 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, q[ds], acc[kt][ds & 1]);
-+                }
-+            }
++            s[0] = g0_ff8{0, 0, 0, 0, 0, 0, 0, 0};
++            s[1] = g0_ff8{0, 0, 0, 0, 0, 0, 0, 0};
++            g0_fa_scores(g0_lds(&Ks[buf][r][0]), q, s[0], s[1]);
 +#pragma unroll
 +            for (int kt = 0; kt < G0_FA_CH / 16; ++kt) {
 +                const g0_ff8 mk = *reinterpret_cast<const g0_ff8 *>(&Ms[buf][wave][hi * (G0_FA_CH / 2) + kt * 8]);
 +#pragma unroll
 +                for (int j = 0; j < 8; ++j) {
-+                    s[kt][j] = acc[kt][0][j] + acc[kt][1][j] + mk[j];
++                    s[kt][j] += mk[j];
 +                    mc = fmaxf(mc, s[kt][j]);
 +                }
 +            }
@@ -292,31 +476,23 @@ index 000000000..72c446e98
 +            }
 +#pragma unroll
 +            for (int kt = 0; kt < G0_FA_CH / 16; ++kt) {
-+                _Float16 own[8];
-+#pragma unroll
-+                for (int j = 0; j < 8; ++j) {
-+                    const float p = m == -INFINITY ? 0.f : __builtin_amdgcn_exp2f(s[kt][j] - m);
-+                    l += p;
-+                    own[j] = (_Float16) p;
-+                }
-+                uint32_t pk[4], pp[4];
++                uint32_t pk[4], pbw[8];
 +#pragma unroll
 +                for (int i = 0; i < 4; ++i) {
-+                    pk[i] = *reinterpret_cast<const uint32_t *>(&own[2 * i]);
-+                    pp[i] = __builtin_amdgcn_permlanex16(pk[i], pk[i], 0x76543210, 0xfedcba98, false, false);
-+                }
-+                const _Float16 * oth = reinterpret_cast<const _Float16 *>(pp);
-+                g0_h16 pb;
-+#pragma unroll
-+                for (int i = 0; i < 8; ++i) {
-+                    pb[2 * i]     = hi ? oth[i] : own[i];
-+                    pb[2 * i + 1] = hi ? own[i] : oth[i];
++                    const float p0 = m == -INFINITY ? 0.f : __builtin_amdgcn_exp2f(s[kt][2 * i] - m);
++                    const float p1 = m == -INFINITY ? 0.f : __builtin_amdgcn_exp2f(s[kt][2 * i + 1] - m);
++                    l += p0 + p1;
++                    typedef _Float16 h2 __attribute__((ext_vector_type(2)));
++                    pk[i] = __builtin_bit_cast(uint32_t, h2{(_Float16) p0, (_Float16) p1});
 +                }
 +#pragma unroll
-+                for (int dt = 0; dt < 8; ++dt) {
-+                    const g0_h16 a = *reinterpret_cast<const g0_h16 *>(&Vt[buf][dt * 16 + r][kt * 16]);
-+                    o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, pb, o[dt]);
++                for (int i = 0; i < 4; ++i) {
++                    const uint32_t pp = __builtin_amdgcn_permlanex16(pk[i], pk[i], 0x76543210, 0xfedcba98, false, false);
++                    const uint32_t even = hi ? pp : pk[i], odd = hi ? pk[i] : pp;  // keys 0,2,.. come from the low lanes
++                    pbw[2 * i]     = (even & 0xFFFFu) | (odd << 16);
++                    pbw[2 * i + 1] = (even >> 16) | (odd & 0xFFFF0000u);
 +                }
++                g0_fa_values(g0_lds(&Vt[buf][r][kt * 16]), *reinterpret_cast<const g0_h16 *>(pbw), o);
 +            }
 +        }
 +        if (more) store(buf ^ 1, kv, vv, mv);
@@ -2188,3 +2364,33 @@ index 88311adb0..bb1b7144e 100644
              cb(gate, "attn_gate_proj", il);
  
              gate = ggml_sigmoid(ctx0, gate);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7907794b1..3e7311365 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4726,6 +4726,16 @@ private:
+                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                             n_swa > 0);
+ 
++                    // g0lden: a short continuation (an agent's tool result) gets one checkpoint, at its first token, instead of a second one
++                    // 4 tokens before its end: that one cost an extra pass and an extra state copy on every turn. If the end of the
++                    // prompt is rewritten later, at most n_ubatch tokens are read again. G0LDEN_SHORT_TURN=0 = off
++                    static const bool g0_short_turn = [] {
++                        const char * e = getenv("G0LDEN_SHORT_TURN");
++                        return !(e && e[0] == '0');
++                    }();
++                    const bool short_turn = g0_short_turn && slot.stats.n_prompt_cached > 0 &&
++                            slot.task->n_tokens() - (int) slot.stats.n_prompt_cached <= n_ubatch;
++
+                     // TODO: do the same for all models, then remove process_mtmd_chunk()
+                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
+                         if (!add_prompt_mixed(slot)) {
+@@ -4841,7 +4851,7 @@ private:
+                         //  - 4 + n_ubatch
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+-                        if (do_checkpoint) {
++                        if (do_checkpoint && !short_turn) {
+                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+ 
+                             bool should_break = false;

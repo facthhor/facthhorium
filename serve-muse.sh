@@ -57,7 +57,7 @@ trap '"$podman" stop --time 10 "$name" >/dev/null 2>&1' TERM INT HUP
   -e "G0LDEN_DRAFT_STOP=${G0LDEN_DRAFT_STOP:-0.3}" -e "G0LDEN_SHORT_TURN=${G0LDEN_SHORT_TURN:-1}" \
   -e "G0LDEN_CONV=${G0LDEN_CONV:-1}" -e "G0LDEN_SAMPLER_SHORTLIST=${G0LDEN_SAMPLER_SHORTLIST:-1}" "${preload[@]}" \
   -e "G0LDEN_DRAFT_ROWS=${G0LDEN_DRAFT_ROWS:-16}" -e "G0LDEN_PROMPT_SHARE=${G0LDEN_PROMPT_SHARE:-192}" -e "G0LDEN_FA_LIST=${G0LDEN_FA_LIST:-1}" \
-  -e G0LDEN_SLOT_AUTO=1 \
+  -e "G0LDEN_PROMPT_STEP=${G0LDEN_PROMPT_STEP:-512}" -e "G0LDEN_MASK_BITS=${G0LDEN_MASK_BITS:-1}" -e G0LDEN_SLOT_AUTO=1 \
   "$image" /opt/g0lden/engine/bin/llama-server \
   --host 127.0.0.1 --port "$port" \
   -m /models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \

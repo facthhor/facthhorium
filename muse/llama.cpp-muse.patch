@@ -428,8 +428,20 @@ index 949114f35..88d36730c 100644
      // the target's temp and seed, read only when the drafter samples probabilistically
      float    temp = 1.0f;
      uint32_t seed = LLAMA_DEFAULT_SEED;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index eccb836ab..90bea2a69 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9719,6 +9719,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+ void ggml_compute_forward_flash_attn_ext(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
++    GGML_ASSERT((dst->src[3] == nullptr || dst->src[3]->type == GGML_TYPE_F16) && "a packed mask is for the g0 attention only");
+     GGML_ASSERT(!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst));
+     switch (ggml_prec_get_acc(dst)) {
+         case GGML_PREC_UNDEFINED:
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 7eb493455..e6791f88d 100644
+index 7eb493455..ad49700f7 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -8,6 +8,7 @@
@@ -440,7 +452,19 @@ index 7eb493455..e6791f88d 100644
  
  template <int ncols1>
  __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
-@@ -1219,6 +1220,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1188,6 +1189,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+     GGML_ASSERT(K != nullptr);
+     GGML_ASSERT(V != nullptr);
+ 
++    // g0lden: only the g0 attention reads a packed mask, and it reads K and V as they are stored
++    if (dst->src[3] && dst->src[3]->type == GGML_TYPE_I32) {
++        return ggml_nbytes(dst);
++    }
++
+     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+ 
+     bool need_f16_K = false;
+@@ -1219,6 +1225,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
  
  void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_set_device(ctx.device);
@@ -450,6 +474,15 @@ index 7eb493455..e6791f88d 100644
      switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
+@@ -1235,5 +1244,8 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+ }
+ 
+ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
++    if (dst->src[3] && dst->src[3]->type == GGML_TYPE_I32) {
++        return ggml_cuda_g0_fattn_supported(device, dst);
++    }
+     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+ }
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
 index 24d8518ec..6094482ed 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
@@ -495,10 +528,10 @@ index 24d8518ec..6094482ed 100644
          return false;
 diff --git a/ggml/src/ggml-cuda/g0-fattn-kernels.cuh b/ggml/src/ggml-cuda/g0-fattn-kernels.cuh
 new file mode 100644
-index 000000000..fe2684193
+index 000000000..c0eee0e41
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g0-fattn-kernels.cuh
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,415 @@
 +#pragma once
 +// g0lden flash attention with GQA 16 and head size 128 (Muse Glimmer), RDNA3 f16 WMMA.
 +// Block = one KV head x one KV slice x 16 query tokens; wave w = one token with its 16 q heads as WMMA rows, so K/V are read once
@@ -686,16 +719,23 @@ index 000000000..fe2684193
 +#endif
 +// Key chunks that at least one of 16 tokens attends to, for a pool shared by several chats.
 +// flags[token block][chunk]; grid (chunks/32, token blocks), block 512: thread = (chunk of 32, token of 16)
-+static __global__ void g0_fattn_chunk_flags(const _Float16 * __restrict__ mask, int64_t m_s1, int n_tokens, int n_kv, int n_ch,
++// BITS: the mask has one bit per key (1 = attend) in 32-bit words and m_s1 counts words
++template <bool BITS>
++static __global__ void g0_fattn_chunk_flags(const void * __restrict__ mask, int64_t m_s1, int n_tokens, int n_kv, int n_ch,
 +                                            uint8_t * __restrict__ flags) {
 +    __shared__ uint8_t any[32][16];
 +    const int tid = threadIdx.x, c = tid & 31, t = tid >> 5, ch = blockIdx.x * 32 + c, tok = blockIdx.y * 16 + t;
 +    bool a = false;
 +    if (ch < n_ch && tok < n_tokens) {
-+        const uint32_t * row = reinterpret_cast<const uint32_t *>(mask + (int64_t) tok * m_s1 + ch * G0_FA_CH);
-+        const int n = min(G0_FA_CH, n_kv - ch * G0_FA_CH) / 2;  // n_kv is a multiple of 256
-+        // a masked key is -inf (0xFC00)
-+        for (int j = 0; j < n; ++j) a |= row[j] != 0xFC00FC00u;
++        const int n = min(G0_FA_CH, n_kv - ch * G0_FA_CH);  // n_kv is a multiple of 256
++        if (BITS) {
++            const uint32_t * row = (const uint32_t *) mask + (int64_t) tok * m_s1 + ch * (G0_FA_CH / 32);
++            for (int j = 0; j < n / 32; ++j) a |= row[j] != 0;
++        } else {
++            const uint32_t * row = reinterpret_cast<const uint32_t *>((const _Float16 *) mask + (int64_t) tok * m_s1 + ch * G0_FA_CH);
++            // a masked key is -inf (0xFC00)
++            for (int j = 0; j < n / 2; ++j) a |= row[j] != 0xFC00FC00u;
++        }
 +    }
 +    any[c][t] = a;
 +    __syncthreads();
@@ -726,12 +766,12 @@ index 000000000..fe2684193
 +}
 +
 +// LIST: the slices divide the chunks of list[token block] instead of all keys
-+template <int KT, int VT, bool LIST>
++template <int KT, int VT, bool LIST, bool BITS>
 +static __global__ __launch_bounds__(512) __attribute__((amdgpu_num_vgpr(G0_FA_VGPR))) void g0_fattn_gqa16(
 +        const _Float16 * __restrict__ QH,
 +        const char * __restrict__ K, int64_t k_s1, int64_t k_s2,
 +        const char * __restrict__ V, int64_t v_s1, int64_t v_s2,
-+        const _Float16 * __restrict__ mask, int64_t m_s1,
++        const void * __restrict__ mask, int64_t m_s1,
 +        int n_tokens, int n_kv, int keys_per_split,
 +        const uint16_t * __restrict__ list, const int * __restrict__ count, int n_ch,
 +        float * __restrict__ part_o, float2 * __restrict__ part_ml) {
@@ -778,7 +818,11 @@ index 000000000..fe2684193
 +            if (kk < k_end) {
 +                kv[i] = g0_kv_load<KT>(K + kvh * k_s2 + kk * k_s1, lpart);
 +                vv[i] = g0_kv_load<VT>(V + kvh * v_s2 + kk * v_s1, lpart);
-+                if (tok0 + lpart < n_tokens) mv[i] = mask ? (float) mask[(int64_t) (tok0 + lpart) * m_s1 + kk] * LOG2E : 0.f;
++                if (tok0 + lpart < n_tokens) {
++                    const int64_t row = (int64_t) (tok0 + lpart) * m_s1;
++                    if (BITS) mv[i] = (((const uint32_t *) mask)[row + (kk >> 5)] >> (kk & 31)) & 1u ? 0.f : -INFINITY;
++                    else      mv[i] = mask ? (float) ((const _Float16 *) mask)[row + kk] * LOG2E : 0.f;
++                }
 +            }
 +        }
 +    };
@@ -1590,10 +1634,10 @@ index 000000000..e391722e5
 +}
 diff --git a/ggml/src/ggml-cuda/g0-w4a8.cu b/ggml/src/ggml-cuda/g0-w4a8.cu
 new file mode 100644
-index 000000000..1ed3c9561
+index 000000000..3445d978f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g0-w4a8.cu
-@@ -0,0 +1,848 @@
+@@ -0,0 +1,888 @@
 +// g0lden: W4A8 products for uniform-scale Q4_K weights on RDNA3 (iu8 WMMA). See g0-w4a8-kernels.cuh.
 +
 +#include "g0-w4a8.cuh"
@@ -2344,20 +2388,36 @@ index 000000000..1ed3c9561
 +    l.n_tokens = n_tokens;
 +    l.n_kv = n_kv;
 +    l.n_ch = n_ch;
-+    g0_fattn_chunk_flags<<<dim3((n_ch + 31) / 32, blocks), 512, 0, ctx.stream()>>>((const _Float16 *) mask->data, mask->nb[1] / 2,
-+        n_tokens, n_kv, n_ch, l.flags);
++    if (mask->type == GGML_TYPE_I32) {
++        g0_fattn_chunk_flags<true><<<dim3((n_ch + 31) / 32, blocks), 512, 0, ctx.stream()>>>(mask->data, mask->nb[1] / 4,
++            n_tokens, n_kv, n_ch, l.flags);
++    } else {
++        g0_fattn_chunk_flags<false><<<dim3((n_ch + 31) / 32, blocks), 512, 0, ctx.stream()>>>(mask->data, mask->nb[1] / 2,
++            n_tokens, n_kv, n_ch, l.flags);
++    }
 +    g0_fattn_chunk_list<<<blocks, 512, 0, ctx.stream()>>>(l.flags, n_ch, l.list, l.count);
 +    return &l;
 +}
 +#endif
 +
-+bool ggml_cuda_g0_fattn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++int ggml_cuda_g0_fattn_max_tokens(int device) {
 +#if G0_W4A8_DEVICE
-+    static const bool on = [] {
++    static const int max_tokens = [] {
 +        const char * e = getenv("G0LDEN_FA");
-+        return !(e && e[0] == '0');
++        const char * m = getenv("G0LDEN_FA_MAX");
++        return e && e[0] == '0' ? 0 : m ? atoi(m) : 2048;
 +    }();
-+    if (!on || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc)) {
++    return GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc) ? max_tokens : 0;
++#else
++    GGML_UNUSED(device);
++    return 0;
++#endif
++}
++
++bool ggml_cuda_g0_fattn_supported(int device, const ggml_tensor * dst) {
++#if G0_W4A8_DEVICE
++    const int max_tokens = ggml_cuda_g0_fattn_max_tokens(device);
++    if (max_tokens <= 0) {
 +        return false;
 +    }
 +    const ggml_tensor * Q = dst->src[0];
@@ -2383,11 +2443,14 @@ index 000000000..1ed3c9561
 +        return false;
 +    }
 +    const int n_tokens = (int) Q->ne[1], n_head = (int) Q->ne[2], n_head_kv = (int) K->ne[2], n_kv = (int) K->ne[1];
-+    static const int max_tokens = getenv("G0LDEN_FA_MAX") ? atoi(getenv("G0LDEN_FA_MAX")) : 2048;
 +    if (n_tokens < 1 || n_tokens > max_tokens || n_head != 16 * n_head_kv || V->ne[1] != n_kv || V->ne[2] != n_head_kv) {
 +        return false;
 +    }
-+    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 || mask->ne[0] < n_kv)) {
++    if (mask && (mask->ne[2] != 1 || mask->ne[3] != 1)) {
++        return false;
++    }
++    // I32: one bit per key
++    if (mask && !(mask->type == GGML_TYPE_F16 && mask->ne[0] >= n_kv) && !(mask->type == GGML_TYPE_I32 && mask->ne[0] * 32 >= n_kv)) {
 +        return false;
 +    }
 +    // f16 rows are read as 16-byte vectors, q4_1 blocks as 4-byte words
@@ -2395,9 +2458,29 @@ index 000000000..1ed3c9561
 +        const size_t a = kvt == G0_KV_F16 ? 16 : 4;
 +        return x->nb[0] == ggml_type_size(x->type) && x->nb[1] % a == 0 && x->nb[2] % a == 0 && ((uintptr_t) x->data) % a == 0;
 +    };
-+    if (Q->nb[0] != sizeof(float) || !aligned(K, kt) || !aligned(V, vt) || dst->nb[0] != sizeof(float)) {
++    return Q->nb[0] == sizeof(float) && aligned(K, kt) && aligned(V, vt) && dst->nb[0] == sizeof(float);
++#else
++    GGML_UNUSED(device);
++    GGML_UNUSED(dst);
++    return false;
++#endif
++}
++
++bool ggml_cuda_g0_fattn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const bool bits = dst->src[3] && dst->src[3]->type == GGML_TYPE_I32;
++    if (!ggml_cuda_g0_fattn_supported(ctx.device, dst)) {
++        GGML_ASSERT(!bits && "no other kernel reads a packed mask");
 +        return false;
 +    }
++#if G0_W4A8_DEVICE
++    const ggml_tensor * Q = dst->src[0];
++    const ggml_tensor * K = dst->src[1];
++    const ggml_tensor * V = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++    float scale;
++    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
++    const int kt = K->type == GGML_TYPE_F16 ? G0_KV_F16 : G0_KV_Q4_1, vt = V->type == GGML_TYPE_F16 ? G0_KV_F16 : G0_KV_Q4_1;
++    const int n_tokens = (int) Q->ne[1], n_head = (int) Q->ne[2], n_head_kv = (int) K->ne[2], n_kv = (int) K->ne[1];
 +    cudaStream_t stream = ctx.stream();
 +    // a pool shared by several chats: read only the key chunks that some of the 16 tokens of a block attend to
 +    static const bool use_list = [] {
@@ -2420,16 +2503,17 @@ index 000000000..1ed3c9561
 +    const float scale_log2 = scale * 1.4426950408889634f;
 +    ggml_cuda_pool_alloc<_Float16> qh(ctx.pool(), (size_t) n_rows * G0_FA_D);
 +    g0_fattn_q_f16<<<n_rows, G0_FA_D, 0, stream>>>((const float *) Q->data, Q->nb[1] / 4, Q->nb[2] / 4, n_tokens, scale_log2, qh.get());
-+    auto * kernel = kt == G0_KV_F16 ? (vt == G0_KV_F16 ? g0_fattn_gqa16<G0_KV_F16, G0_KV_F16, false> : g0_fattn_gqa16<G0_KV_F16, G0_KV_Q4_1, false>)
-+                                    : (vt == G0_KV_F16 ? g0_fattn_gqa16<G0_KV_Q4_1, G0_KV_F16, false> : g0_fattn_gqa16<G0_KV_Q4_1, G0_KV_Q4_1, false>);
-+    if (cl) {
-+        kernel = kt == G0_KV_F16 ? (vt == G0_KV_F16 ? g0_fattn_gqa16<G0_KV_F16, G0_KV_F16, true> : g0_fattn_gqa16<G0_KV_F16, G0_KV_Q4_1, true>)
-+                                 : (vt == G0_KV_F16 ? g0_fattn_gqa16<G0_KV_Q4_1, G0_KV_F16, true> : g0_fattn_gqa16<G0_KV_Q4_1, G0_KV_Q4_1, true>);
-+    }
++    auto pick = [&](auto list, auto packed) {
++        constexpr bool L = decltype(list)::value, B = decltype(packed)::value;
++        return kt == G0_KV_F16 ? (vt == G0_KV_F16 ? g0_fattn_gqa16<G0_KV_F16, G0_KV_F16, L, B> : g0_fattn_gqa16<G0_KV_F16, G0_KV_Q4_1, L, B>)
++                               : (vt == G0_KV_F16 ? g0_fattn_gqa16<G0_KV_Q4_1, G0_KV_F16, L, B> : g0_fattn_gqa16<G0_KV_Q4_1, G0_KV_Q4_1, L, B>);
++    };
++    auto * kernel = cl ? (bits ? pick(std::true_type{},  std::true_type{}) : pick(std::true_type{},  std::false_type{}))
++                       : (bits ? pick(std::false_type{}, std::true_type{}) : pick(std::false_type{}, std::false_type{}));
 +    kernel<<<dim3(n_head_kv, splits, chunks), 512, 0, stream>>>(qh.get(),
 +        (const char *) K->data, K->nb[1], K->nb[2],
 +        (const char *) V->data, V->nb[1], V->nb[2],
-+        mask ? (const _Float16 *) mask->data : nullptr, mask ? mask->nb[1] / 2 : 0,
++        mask ? mask->data : nullptr, mask ? mask->nb[1] / (bits ? 4 : 2) : 0,
 +        n_tokens, n_kv, kps, cl ? cl->list : nullptr, cl ? cl->count : nullptr, cl ? cl->n_ch : 0,
 +        part_o.get(), part_ml.get());
 +    g0_fattn_combine<<<n_rows, G0_FA_D, 0, stream>>>(part_o.get(), part_ml.get(), splits, n_rows, n_tokens,
@@ -2444,10 +2528,10 @@ index 000000000..1ed3c9561
 +}
 diff --git a/ggml/src/ggml-cuda/g0-w4a8.cuh b/ggml/src/ggml-cuda/g0-w4a8.cuh
 new file mode 100644
-index 000000000..fe3daf2ca
+index 000000000..110a19cb3
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g0-w4a8.cuh
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,23 @@
 +#pragma once
 +
 +#include "common-context.cuh"
@@ -2467,8 +2551,12 @@ index 000000000..fe3daf2ca
 +
 +// flash attention for GQA 16, head size 128, f16 or q4_1 K/V; returns false if not handled. G0LDEN_FA=0 = off.
 +bool ggml_cuda_g0_fattn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++// whether it takes this node, and the most query tokens it takes on a device (0 = it is off). An I32 mask has one bit per key
++// (1 = attend), for this attention only: no other kernel reads it
++bool ggml_cuda_g0_fattn_supported(int device, const ggml_tensor * dst);
++int  ggml_cuda_g0_fattn_max_tokens(int device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e57a2c3ee..696bb9342 100644
+index e57a2c3ee..121f0aa85 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -4,6 +4,7 @@
@@ -2633,7 +2721,7 @@ index e57a2c3ee..696bb9342 100644
  
      ggml_cuda_set_device(cuda_ctx->device);
  
-@@ -4272,8 +4381,20 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4272,8 +4381,28 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -2646,8 +2734,16 @@ index e57a2c3ee..696bb9342 100644
 +    return ggml_cuda_g0_w4a8_prepare(buf_ctx->device, t);
 +}
 +
++// g0lden: the most tokens per ubatch the g0 attention takes, 0 if it is off, see g0-w4a8.cuh
++static int ggml_backend_cuda_g0_fattn_max_tokens(ggml_backend_dev_t dev) {
++    return ggml_cuda_g0_fattn_max_tokens(((const ggml_backend_cuda_device_context *) dev->context)->device);
++}
++
  static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      GGML_UNUSED(reg);
++    if (strcmp(name, "ggml_backend_g0_fattn_max_tokens") == 0) {
++        return (void *)ggml_backend_cuda_g0_fattn_max_tokens;
++    }
 +    if (strcmp(name, "ggml_backend_g0_prepare_weight") == 0) {
 +        return (void *)ggml_backend_cuda_g0_prepare_weight;
 +    }
@@ -2677,6 +2773,20 @@ index ab739452d..ba9b51840 100644
 +
      const int cc        = ggml_cuda_info().devices[ctx.device].cc;
      const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+ 
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 741da34e4..4c78dea93 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5583,7 +5583,8 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
+     }
+ 
+     if (mask) {
+-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
++        // g0lden: I32 = one bit per key, see g0-w4a8.cuh
++        GGML_ASSERT(mask->type == GGML_TYPE_F16 || (mask->type == GGML_TYPE_I32 && !kv_rows && mask->ne[0]*32 == k->ne[1]));
+         GGML_ASSERT(ggml_is_contiguous(mask));
+         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
  
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
 index d6bde6fa1..b74a5638b 100644
@@ -2713,8 +2823,66 @@ index a6b6bffca..7c4f2ed0a 100644
      LLM_TENSOR_DFLASH_CTX_MIX,
      LLM_TENSOR_DFLASH_CTX_NORM,
      LLM_TENSOR_DFLASH_ATTN_K_CTX,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 454d4fe9e..f6a395773 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -392,6 +392,7 @@ llama_context::llama_context(
+ 
+     cparams.op_offload     = params.op_offload;
+     cparams.kv_unified     = params.kv_unified;
++    cparams.g0_mask_bits   = false; // decided with the backends
+     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
+ 
+     // the Hy4 flash pools gather their members from a single KV stream
+@@ -639,6 +640,33 @@ llama_context::llama_context(
+ 
+         cparams.pipeline_parallel = pipeline_parallel;
+ 
++        // g0lden: the packed mask is for models whose full-attention layers all run on the g0 attention, G0LDEN_MASK_BITS=0 = off
++        {
++            typedef int (*max_tokens_fn_t)(ggml_backend_dev_t);
++
++            const char * env = getenv("G0LDEN_MASK_BITS");
++            const auto type_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_Q4_1; };
++
++            bool ok = !(env && env[0] == '0') && model.arch == LLM_ARCH_MUSE_GLIMMER && cparams.flash_attn && !cparams.auto_fa &&
++                cparams.offload_kqv && !hparams.use_alibi && !hparams.attn_soft_cap && type_ok(params.type_k) && type_ok(params.type_v) &&
++                (cparams.kv_unified || cparams.n_seq_max == 1);
++
++            for (uint32_t il = 0; ok && il < hparams.n_layer(); ++il) {
++                if (hparams.is_swa(il)) {
++                    continue;
++                }
++                auto * dev = model.dev_layer(il);
++                auto fn = dev ? (max_tokens_fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_g0_fattn_max_tokens") : nullptr;
++                ok = fn && fn(dev) >= (int) cparams.n_ubatch && hparams.n_head(il) == 16*hparams.n_head_kv(il) &&
++                    hparams.n_embd_head_k(il) == 128 && hparams.n_embd_head_v(il) == 128;
++            }
++
++            cparams.g0_mask_bits = ok;
++            if (ok) {
++                LLAMA_LOG_INFO("%s: g0: packed attention mask\n", __func__);
++            }
++        }
++
+         if (cparams.pipeline_parallel) {
+             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
+         }
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index c52bb4491..7b4534fde 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -53,6 +53,7 @@ struct llama_cparams {
+     bool no_perf;
+     bool op_offload;
+     bool kv_unified;
++    bool g0_mask_bits;       // g0lden: the KQ mask of the full-attention cache has one bit per cell, for the g0 attention
+     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
+     bool pipeline_parallel;
+     bool training;           // set by llama_opt_init()
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 167a13688..b09b670f1 100644
+index 167a13688..ad5825366 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -28,6 +28,9 @@
@@ -2727,7 +2895,30 @@ index 167a13688..b09b670f1 100644
  // dedup helpers
  
  static ggml_tensor * build_attn_inp_kq_mask(
-@@ -47,6 +50,9 @@ static ggml_tensor * build_attn_inp_kq_mask(
+@@ -35,11 +38,21 @@ static ggml_tensor * build_attn_inp_kq_mask(
+         const llama_kv_cache_context * mctx,
+         const llama_ubatch & ubatch,
+         const llama_cparams & cparams,
+-        bool force_f16 = false) {
++        bool force_f16 = false,
++        bool g0_bits   = false) {
+     const auto n_kv     = mctx->get_n_kv();
+     const auto n_tokens = ubatch.n_tokens;
+     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+ 
++    // g0lden: one bit per cell instead of 16, at 512K cells and 512 tokens 32 MiB instead of 512 (in RAM and on the GPU)
++    if (g0_bits && n_stream == 1 && n_kv % 32 == 0) {
++        ggml_tensor * res = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_kv/32, n_tokens, 1, 1);
++        ggml_set_input(res);
++        ggml_set_name(res, "attn_inp_kq_mask");
++        res->op_params[G0_FA_PARAM_KV_OWN] = (int32_t) mctx->get_n_kv_own();
++        return res;
++    }
++
+     // flash attention and the lightning indexer require an f16 mask
+     const auto type = (cparams.flash_attn || force_f16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+ 
+@@ -47,6 +60,9 @@ static ggml_tensor * build_attn_inp_kq_mask(
      ggml_set_input(res);
      ggml_set_name(res, "attn_inp_kq_mask");
  
@@ -2737,7 +2928,12 @@ index 167a13688..b09b670f1 100644
      return res;
  }
  
-@@ -65,6 +71,7 @@ static bool can_reuse_kq_mask(
+@@ -61,10 +77,11 @@ static bool can_reuse_kq_mask(
+ 
+     bool res = true;
+ 
+-    res &= (kq_mask->ne[0] == n_kv);
++    res &= (kq_mask->ne[0] * (kq_mask->type == GGML_TYPE_I32 ? 32 : 1) == n_kv);
      res &= (kq_mask->ne[1] == n_tokens/n_stream);
      res &= (kq_mask->ne[2] == 1);
      res &= (kq_mask->ne[3] == n_stream);
@@ -2745,7 +2941,26 @@ index 167a13688..b09b670f1 100644
  
      return res;
  }
-@@ -3314,6 +3321,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+@@ -106,7 +123,8 @@ static llm_attn_mask build_attn_inp_attn_mask(
+         ggml_context * ctx,
+         const llama_kv_cache_context * mctx,
+         const llama_ubatch & ubatch,
+-        const llama_cparams & cparams) {
++        const llama_cparams & cparams,
++        bool g0_bits = false) {
+     llm_attn_mask attn_mask;
+ 
+     attn_mask.n_kv = mctx->get_n_kv();
+@@ -115,7 +133,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
+ 
+     if (n_kv_rows == 0) {
+         attn_mask.rows = nullptr;
+-        attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
++        attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams, false, g0_bits);
+     } else {
+         const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
+ 
+@@ -3314,6 +3332,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
              cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                        hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
          }
@@ -2755,6 +2970,15 @@ index 167a13688..b09b670f1 100644
          res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
  
          ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
+@@ -4175,7 +4196,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
+         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
+         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
+ 
+-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
++        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams, cparams.g0_mask_bits);
+     }
+ 
+     {
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
 index 8ce8e0165..6c27a5df5 100644
 --- a/src/llama-kv-cache-iswa.cpp
@@ -2788,10 +3012,18 @@ index 8ce8e0165..6c27a5df5 100644
              hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
  }
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 129bb6da5..bb3b72c04 100644
+index 129bb6da5..6e89d4fa5 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -932,7 +932,133 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
+@@ -12,6 +12,7 @@
+ #include <limits>
+ #include <map>
+ #include <stdexcept>
++#include <type_traits>
+ #include <unordered_map>
+ 
+ static bool ggml_is_power_of_2(int n) {
+@@ -932,7 +933,133 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
      return updated;
  }
  
@@ -2925,7 +3157,114 @@ index 129bb6da5..bb3b72c04 100644
  
      if (debug > 0) {
          for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-@@ -3197,6 +3323,7 @@ bool llama_kv_cache_context::apply() {
+@@ -1730,8 +1857,23 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+ 
+     const int32_t * rows_all = args.rows;
+ 
+-    const T mask_keep = llama_cast<T>(0.0f);
+-    const T mask_drop = llama_cast<T>(-INFINITY);
++    // g0lden: uint32_t = one bit per column (1 = attend), n_kv is a multiple of 32
++    constexpr bool bits = std::is_same_v<T, uint32_t>;
++    GGML_ASSERT(!bits || (!alibi && n_kv % 32 == 0));
++
++    // elements of a row
++    const int64_t n_row = bits ? n_kv/32 : n_kv;
++
++    const auto mask_value = [](float x) {
++        if constexpr (std::is_same_v<T, uint32_t>) {
++            GGML_UNUSED(x);
++            return T(0);
++        } else {
++            return llama_cast<T>(x);
++        }
++    };
++    [[maybe_unused]] const T mask_keep = mask_value(0.0f);
++    [[maybe_unused]] const T mask_drop = mask_value(-INFINITY);
+ 
+     // the min position in the batch for each sequence
+     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+@@ -1772,7 +1914,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+             const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
+             const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
+ 
+-            const uint64_t idst = n_kv*i;
++            const uint64_t idst = n_row*i;
+ 
+             // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
+             // the only cells that could change are the ones that are with similar positions as the
+@@ -1788,12 +1930,16 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+                 if (seq_srct.find(seq_id) != seq_srct.end()) {
+                     const uint32_t srct = seq_srct[seq_id];
+ 
+-                    const uint64_t idst_prev = n_kv*srct;
++                    const uint64_t idst_prev = n_row*srct;
+ 
+-                    std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
++                    std::copy(data + idst_prev, data + idst_prev + n_row, data + idst);
+ 
+                     prev = true;
+                 } else {
++                    if (bits) {
++                        std::fill(data + idst, data + idst + n_row, T(0));
++                    }
++
+                     idxs.clear();
+                     idxs.reserve(ubatch->n_tokens + n_swa + 32);
+ 
+@@ -1866,7 +2012,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+                     }
+                 }
+ 
+-                if (alibi) {
++                if constexpr (bits) {
++                    data[idst + c/32] |= 1u << (c%32);
++                } else if (alibi) {
+                     data[idst + c] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
+                 } else {
+                     data[idst + c] = mask_keep;
+@@ -1874,7 +2022,13 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+ 
+                 continue;
+ skip:
+-                data[idst + c] = mask_drop;
++                if constexpr (bits) {
++                    if (prev) {
++                        data[idst + c/32] &= ~(1u << (c%32));
++                    }
++                } else {
++                    data[idst + c] = mask_drop;
++                }
+             }
+         }
+     }
+@@ -1883,7 +2037,7 @@ skip:
+ template<typename T, bool causal, bool swa, bool is_2d>
+ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
+     const bool alibi = args.hparams.use_alibi;
+-    if (alibi) {
++    if (alibi && !std::is_same_v<T, uint32_t>) {
+         set_input_attn_mask_impl<T, causal, swa, is_2d, true> (args, data);
+     } else {
+         set_input_attn_mask_impl<T, causal, swa, is_2d, false>(args, data);
+@@ -1941,7 +2095,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+ 
+         const uint32_t n_tokens = ubatch->n_tokens;
+ 
+-        const int64_t n_kv     = dst->ne[0];
++        const int64_t n_kv     = dst->ne[0] * (dst->type == GGML_TYPE_I32 ? 32 : 1);
+         const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
+ 
+         GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+@@ -1982,6 +2136,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+ 
+         if (dst->type == GGML_TYPE_F16) {
+             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
++        } else if (dst->type == GGML_TYPE_I32) {
++            set_input_attn_mask_impl<uint32_t>(args, (uint32_t *) dst->data, causal_attn);
+         } else {
+             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+         }
+@@ -3197,6 +3353,7 @@ bool llama_kv_cache_context::apply() {
      kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
      n_kv      = kv->get_n_kv(sinfos[i_cur]);
      n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
@@ -3275,7 +3614,7 @@ index e14f414f8..ff330b8bd 100644
  
  //
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7907794b1..04d78c8d4 100644
+index 7907794b1..a22f95d72 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -317,6 +317,9 @@ struct server_slot {
@@ -3314,8 +3653,8 @@ index 7907794b1..04d78c8d4 100644
          if (!params_base.kv_unified) {
 -            return res;
 +            return false;
-+        }
-+
+         }
+ 
 +        // cells still wanted: the prompts being read and one step of the chats that generate
 +        int64_t n_want = llama_n_batch(ctx_tgt) + n_restore;
 +        int64_t n_used = 0;
@@ -3328,8 +3667,8 @@ index 7907794b1..04d78c8d4 100644
 +        const int64_t n_short = n_want - ((int64_t) llama_n_ctx(ctx_tgt) - n_used);
 +        if (n_restore > 0 && n_short <= 0) {
 +            return false; // there is room: the file is the problem, no chat has to go for it
-         }
- 
++        }
++
 +        server_slot * best = nullptr;
          for (auto & slot : slots) {
 -            if (slot.is_processing()) {
@@ -3356,11 +3695,13 @@ index 7907794b1..04d78c8d4 100644
 -                slot.prompt_clear();
 +        SRV_WRN("the shared pool is full: clearing the idle slot %d with %d tokens (%" PRId64 " cells short)\n", best->id, best->prompt.n_tokens(), n_short);
 +        best->prompt_clear();
-+
+ 
+-                res = true;
 +        return true;
 +    }
  
--                res = true;
+-                // clear slots one by one
+-                break;
 +    // g0lden: a client written for one slot saves and restores slot 0. With several, G0LDEN_SLOT_AUTO=1 takes that as the chat
 +    // that ran last (save), or the slot that is cheapest to lose (restore: empty, else the shortest idle chat). A request for
 +    // slot 0 is matched to its chat like one without a slot
@@ -3371,9 +3712,7 @@ index 7907794b1..04d78c8d4 100644
 +        }();
 +        return on;
 +    }
- 
--                // clear slots one by one
--                break;
++
 +    int slot_action_id(int id_slot, bool is_save) const {
 +        if (!g0_slot_auto() || id_slot != 0 || slots.size() < 2) {
 +            return id_slot;
@@ -3547,7 +3886,7 @@ index 7907794b1..04d78c8d4 100644
          // make checkpoints if needed
          iterate(drafting, [&](server_slot & slot) {
              auto & draft = slot.spec_draft;
-@@ -4291,12 +4390,21 @@ private:
+@@ -4291,12 +4390,58 @@ private:
          auto & alora_scale       = batch.alora_scale;
          auto & alora_disabled_id = batch.alora_disabled_id;
  
@@ -3557,20 +3896,58 @@ index 7907794b1..04d78c8d4 100644
 +            const char * e = getenv("G0LDEN_PROMPT_SHARE");
 +            return e ? atoi(e) : 192;
 +        }();
-+        const int32_t n_batch_fill = n_generating > 0 && params_base.kv_unified && n_prompt_share > 0
-+            ? std::min(n_batch, std::max(n_prompt_share, batch.size() + 32)) : n_batch;
++        // while no chat generates, a message that arrives waits for the step that runs: G0LDEN_PROMPT_STEP sets the rows of it
++        static const int32_t n_prompt_step = [] {
++            const char * e = getenv("G0LDEN_PROMPT_STEP");
++            return e ? atoi(e) : 512;
++        }();
++        const bool g0_shared = params_base.kv_unified && slots.size() > 1;
++
++        // the prompt with the least left to read goes first: a short message does not wait for a long prompt in a lower slot
++        std::vector<server_slot *> prompt_order;
++        for (auto & slot : slots) {
++            prompt_order.push_back(&slot);
++        }
++        int  n_reading  = 0;
++        bool has_short  = false; // a prompt that one small step can finish
++        if (g0_shared) {
++            std::vector<int32_t> n_left(slots.size(), 0);
++            for (size_t i = 0; i < slots.size(); i++) {
++                const auto & slot = slots[i];
++                if (slot.task && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT)) {
++                    const int32_t n_have = slot.state == SLOT_STATE_STARTED
++                        ? (int32_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens) : slot.prompt.n_tokens();
++                    n_left[i] = slot.task->n_tokens() - n_have;
++                    n_reading++;
++                    has_short = has_short || n_left[i] <= n_prompt_share;
++                }
++            }
++            std::stable_sort(prompt_order.begin(), prompt_order.end(), [&](const server_slot * a, const server_slot * b) {
++                return n_left[a - slots.data()] < n_left[b - slots.data()];
++            });
++        }
++
++        // a chat that generates, or is about to, does not wait for full steps of another one's prompt
++        const bool    g0_small     = g0_shared && n_prompt_share > 0 && (n_generating > 0 || (n_reading > 1 && has_short));
++        const int32_t n_batch_fill =
++            g0_small                       ? std::min(n_batch, std::max(n_prompt_share, batch.size() + 32)) :
++            g0_shared && n_prompt_step > 0 ? std::min(n_batch, std::max(n_prompt_step,  batch.size() + 32)) : n_batch;
++        std::stable_partition(prompt_order.begin(), prompt_order.end(), [](const server_slot * slot) {
++            return !(slot->is_processing() && slot->task->is_child()); // children after their parents
++        });
 +
          // next, batch any pending prompts without exceeding n_batch
          if (params_base.cont_batching || batch.size() == 0) {
              bool add_ok = true; // false means the batch is full, skip remaining slots
  
-             iterate(slots, [&](server_slot & slot) {
+-            iterate(slots, [&](server_slot & slot) {
 -                if (!add_ok || batch.size() >= n_batch) {
++            iterate(prompt_order, [&](server_slot & slot) {
 +                if (!add_ok || batch.size() >= n_batch_fill) {
                      return; // batch is full, skip remaining slots
                  }
  
-@@ -4330,7 +4438,7 @@ private:
+@@ -4330,7 +4475,7 @@ private:
                      }
  
                      // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
@@ -3579,7 +3956,7 @@ index 7907794b1..04d78c8d4 100644
                          const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
                          add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
                          slot.prompt.tokens.push_back(cur_tok);
-@@ -4726,6 +4834,16 @@ private:
+@@ -4726,6 +4871,16 @@ private:
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                              n_swa > 0);
  
@@ -3596,7 +3973,7 @@ index 7907794b1..04d78c8d4 100644
                      // TODO: do the same for all models, then remove process_mtmd_chunk()
                      if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
                          if (!add_prompt_mixed(slot)) {
-@@ -4785,7 +4903,7 @@ private:
+@@ -4785,7 +4940,7 @@ private:
                      const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
  
                      // add prompt tokens for processing in the current batch
@@ -3605,7 +3982,7 @@ index 7907794b1..04d78c8d4 100644
                          // get next token to process
                          llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                          if (cur_tok == LLAMA_TOKEN_NULL) {
-@@ -4841,7 +4959,7 @@ private:
+@@ -4841,7 +4996,7 @@ private:
                          //  - 4 + n_ubatch
                          //  - 4
                          // ref: https://github.com/ggml-org/llama.cpp/pull/20288
@@ -3614,7 +3991,7 @@ index 7907794b1..04d78c8d4 100644
                              static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
  
                              bool should_break = false;
-@@ -4990,6 +5108,57 @@ private:
+@@ -4990,6 +5145,57 @@ private:
          return true;
      }
  
@@ -3672,7 +4049,7 @@ index 7907794b1..04d78c8d4 100644
      // the KV cache is full: pause the request that the scheduler picks so that the others can go on
      // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
      // returns false when no request can be paused to make room
-@@ -5349,7 +5518,13 @@ private:
+@@ -5349,7 +5555,13 @@ private:
  
              // verify and try to accept the draft
              {
@@ -3687,7 +4064,7 @@ index 7907794b1..04d78c8d4 100644
  
                  GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                  GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
-@@ -5376,11 +5551,6 @@ private:
+@@ -5376,11 +5588,6 @@ private:
  
                  const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
  

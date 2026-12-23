@@ -2,6 +2,8 @@
 
 g0lden (named Facthhorium until v0.6.2) runs Inkling 2 Mini on AMD GPUs with Loom, Qwen4-35B-A3B with a patched Super ROC, and Muse Glimmer 1.5 30B with a patched llama.cpp. It was tested on the Radeon 8060S (gfx1151).
 
+v0.10.1 (unreleased): Muse Glimmer 1.5 takes about 1 GB less memory at 524,288 tokens of context, with the same output and speed, and a short message no longer waits for the long prompt of another chat (18 s before, 1 to 3 s now). See [verification/v0.10.1.md](verification/v0.10.1.md).
+
 v0.10.0 (unreleased): Muse Glimmer 1.5 serves several chats at once from one 524,288-token pool. Three short chats decode at 104 tok/s together (73 with the same three slots on v0.9.0), a 50K chat beside two short ones at 83 (45), and one chat alone is as fast as before. See [Several chats on Glimmer](#several-chats-on-glimmer) and [verification/v0.10.0.md](verification/v0.10.0.md).
 
 v0.9.0 (unreleased): Muse Glimmer 1.5 is faster in long agent sessions. With 50K to 100K tokens of context a decode round takes 5 to 12% less time and a short tool result is read in about 25% less. The engine no longer keeps a CPU core busy while it generates (107% to 13% of a core). See [verification/v0.9.0.md](verification/v0.9.0.md).
@@ -272,10 +274,11 @@ Measured at 45 W:
 - Each chat may grow to the whole pool. When it is full, the idle chat that is cheapest to read again leaves; when none is idle, the newest request waits and goes on later.
 - Chats that generate together share one 16-token round of the model, so the total speed grows with the chats instead of staying the same. The output distribution of each chat does not change.
 - While a chat generates, the prompts of the others are read in steps of 192 tokens, so it keeps going.
+- When several prompts wait, the shortest is read first.
 - A new chat with the same system prompt and tools as another one reads only its own message. A chat keeps its slot when others with the same start arrive.
 - For clients written for one slot, saving slot 0 takes the chat that ran last and restoring into it takes an empty slot, or the shortest idle chat.
 
-Numbers are in [verification/v0.10.0.md](verification/v0.10.0.md).
+Numbers are in [verification/v0.10.0.md](verification/v0.10.0.md) and [verification/v0.10.1.md](verification/v0.10.1.md).
 
 Slot save and restore carry the drafter state and the context checkpoints, so rati0's h0t, pause and model_yield work: after a save, an unload, a reload and a restore, the next turn read 14 tokens, also when it dropped a 2,500-token answer that had been cut off.
 

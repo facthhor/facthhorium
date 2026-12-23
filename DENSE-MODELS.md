@@ -260,6 +260,21 @@ Verify pass at depth, tok/s of a 16-token batch (higher is better):
 A sliding-window layer masks most of the keys in a long batch. If every key in a chunk is masked for the whole wave, the kernel
 skips the chunk. This is exact and matters for prefill.
 
+### 6.5 Look at the working memory of a long context
+
+The working buffers are reserved for the worst case: a full cache and a full micro-batch. At 524,288 cells and 512 tokens two parts of them were
+only there because of the context length:
+
+- The attention mask, fp16: 512 MB in RAM and 512 MB more for its copy on the GPU. One bit per cell says the same (attend or not) in 32 MB each. The
+  kernel tests a bit where it read a number; the result is identical.
+- Room to convert a quantized cache to fp16, 512 MB, which stock kernels need and an attention that reads the cache as stored (6.2) never uses. The
+  allocator does not know that, so tell it for the nodes that can only run on your kernel.
+
+Together this saved 1.1 GB; the parts do not add up because the buffers share space.
+
+No other kernel can read a packed mask. Decide once per context that every full-attention layer runs on yours, and stop with an error
+where it does not, or the mask is read as something else.
+
 ## 7. Fewer, larger kernels
 
 Glimmer's graph has 2,340 nodes. Once the products are close to the roof, the time between them is what remains.
@@ -376,8 +391,10 @@ chats have to share it.
    cells, make a list of the 32-key chunks that a group of 16 tokens can see at all, once per graph, and let every layer divide that list
    instead of the array. An idle 100K chat cost a 50K one 4.4 ms per round before and about 1 ms after. A graph capture keeps the pointers it saw, so
    never free such a list.
-4. **Cut prompts into steps.** A 2,048-token step stops every other chat for 5 seconds. While a chat generates, a step has 192 rows, drafts included (the batch
-   kernel pads to 64: 128 prompt tokens plus 16 draft rows would cost as much as 192).
+4. **Cut prompts into steps, the shortest one first.** A 2,048-token step stops every other chat for 5 seconds. While a chat generates, a step has 192 rows, drafts included (the batch
+   kernel pads to 64: 128 prompt tokens plus 16 draft rows would cost as much as 192). Two more rules, both found in real use: fill a step with
+   the prompt that has the least left, not in slot order, or a short message waits for the whole long prompt of a lower slot (18 s in a test); and
+   read a lone prompt in steps of 512, not 2,048, because a message that arrives waits for the step that runs. That costs no reading speed.
 5. **Choose the slot by what has to be read again.** Chats of one client start with the same system prompt and tools. Picking the slot with the longest common
    prefix lets a new chat take a long one's slot and drop its history. Count the new tokens plus the tokens another chat would lose, and treat a
    prompt that covers the slot's last user message as the same chat, whose dropped reasoning is no loss. The same rule picks who leaves a full pool.
@@ -587,7 +604,9 @@ All kernels live in `muse/llama.cpp-muse.patch`. Set a switch to compare with an
 | `G0LDEN_DRAFT_ROWS=n` | rows that the chats of a round share (16), 0 = every chat checks its whole draft |
 | `G0LDEN_DRAFT_BLOCK=n` | draft block with several chats (16, or 8 from three chats and for long ones) |
 | `G0LDEN_PROMPT_SHARE=n` | rows of a prompt step while another chat generates (192), 0 = no limit |
+| `G0LDEN_PROMPT_STEP=n` | rows of a prompt step in a shared pool while no chat generates (512), 0 = no limit |
 | `G0LDEN_FA_LIST=0` | attention reads all cells of a shared pool |
+| `G0LDEN_MASK_BITS=0` | attention mask in fp16 instead of one bit per cell |
 | `G0LDEN_SLOT_AUTO=1` | launcher: "slot 0" means the chat that ran last (save) or a free slot (restore) |
 | `G0LDEN_MUSE_DRAFT_SAMPLING=greedy` | launcher: greedy drafts |
 | `G0LDEN_MUSE_DRAFTER=file` | launcher: another drafter file |
@@ -605,4 +624,4 @@ All kernels live in `muse/llama.cpp-muse.patch`. Set a switch to compare with an
 | `src/llama-kv-cache.cpp` | cells of a chat kept together |
 | `src/llama-kv-cache-iswa.cpp` | separate KV types for global and window layers |
 
-Measurements: [v0.8.0](verification/v0.8.0.md), [v0.9.0](verification/v0.9.0.md), [v0.10.0](verification/v0.10.0.md). Changes to upstream code: [MODIFICATIONS.md](MODIFICATIONS.md).
+Measurements: [v0.8.0](verification/v0.8.0.md), [v0.9.0](verification/v0.9.0.md), [v0.10.0](verification/v0.10.0.md), [v0.10.1](verification/v0.10.1.md). Changes to upstream code: [MODIFICATIONS.md](MODIFICATIONS.md).
